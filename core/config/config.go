@@ -33,9 +33,6 @@ import (
 // # keys file as a corresponding script which is executed during an SSH attempt.
 // scripts_dir = "/home/fristonio/.beast/scripts"
 //
-// # Base OS image that beast allows the challenges to use.
-// allowed_base_images = ["ubuntu:24.04", "ubuntu:22.04", "ubuntu:20.04", "ubuntu:18.04", "debian:bookworm"]
-//
 // # Beast static URL refers to the host used by beast for serving static content
 // # of the challenges, whenever required. It follows the URL pattern like
 // # [beast_static_url]/static/[chall_dir]/[file_name]
@@ -114,7 +111,6 @@ import (
 type BeastConfig struct {
 	AuthorizedKeysFile   string                     `toml:"authorized_keys_file"`
 	BeastScriptsDir      string                     `toml:"scripts_dir"`
-	AllowedBaseImages    []string                   `toml:"allowed_base_images"`
 	AvailableServers     map[string]AvailableServer `toml:"available_servers"`
 	GitRemotes           []GitRemote                `toml:"remote"`
 	PsqlConf             PsqlConfig                 `toml:"psql_config"`
@@ -185,6 +181,14 @@ func ValidatePortRange(portRange string) error {
 
 func (config *BeastConfig) ValidateConfig() error {
 	log.Debug("Validating BeastConfig structure")
+
+	if relativePath, ok := strings.CutPrefix(config.AuthorizedKeysFile, "$HOME/"); ok {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("resolve home directory for authorized_keys_file: %w", err)
+		}
+		config.AuthorizedKeysFile = filepath.Join(homeDir, relativePath)
+	}
 
 	if config.AuthorizedKeysFile != "" {
 		err := utils.CreateFileIfNotExist(config.AuthorizedKeysFile)
@@ -257,10 +261,6 @@ func (config *BeastConfig) ValidateConfig() error {
 
 	if err != nil {
 		return fmt.Errorf("invalid beast static URL provided : %s", config.BeastStaticUrl)
-	}
-
-	if !utils.StringInSlice(core.DEFAULT_BASE_IMAGE, config.AllowedBaseImages) {
-		config.AllowedBaseImages = append(config.AllowedBaseImages, core.DEFAULT_BASE_IMAGE)
 	}
 
 	if config.JWTSecret == "" {

@@ -84,10 +84,11 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 	var deploymentType string
 
 	if config.Challenge.Env.DockerCompose != "" {
-		err = config.Challenge.Env.ExtractPortsCompose(challengeStagingDir)
+		portVariables, err := readStagedComposePorts(challengeStagingDir)
 		if err != nil {
-			return nil, fmt.Errorf("failed to extract port variables from compose file: %s", err.Error())
+			return nil, err
 		}
+		config.Challenge.Env.PortVariables = portVariables
 
 		ports, err := allocateInstancePortsCompose(serverDeployed, config.Challenge.Env)
 		if err != nil {

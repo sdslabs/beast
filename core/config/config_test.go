@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -84,15 +83,14 @@ func TestValidateInstancedComposeSSHContractRequiresPortVariables(t *testing.T) 
 }
 
 func TestChallengeEnvPlainStringVarValidation(t *testing.T) {
-	prevCfg := Cfg
-	Cfg = &BeastConfig{
-		AllowedBaseImages: []string{core.DEFAULT_BASE_IMAGE},
-	}
-	defer func() { Cfg = prevCfg }()
-
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, core.DEFAULT_DOCKER_FILE), []byte("FROM ubuntu:24.04\n"), 0644); err != nil {
+		t.Fatalf("write Dockerfile: %v", err)
+	}
+
 	env := ChallengeEnv{
-		Ports: []uint32{8080},
+		Ports:     []uint32{8080},
+		DockerCtx: core.DEFAULT_DOCKER_FILE,
 		EnvironmentVars: []EnvironmentVar{
 			{Key: "FOO", Value: "hello_world"},
 			{Key: "EMPTY_VAL_ALLOWED", Value: ""},
@@ -103,7 +101,8 @@ func TestChallengeEnvPlainStringVarValidation(t *testing.T) {
 	}
 
 	invalidEnv := ChallengeEnv{
-		Ports: []uint32{8080},
+		Ports:     []uint32{8080},
+		DockerCtx: core.DEFAULT_DOCKER_FILE,
 		EnvironmentVars: []EnvironmentVar{
 			{Key: "", Value: "hello_world"},
 		},
@@ -113,19 +112,45 @@ func TestChallengeEnvPlainStringVarValidation(t *testing.T) {
 	}
 }
 
-func TestOpenSSHServerInjectionScopedToInstancedSSH(t *testing.T) {
-	prevCfg := Cfg
-	Cfg = &BeastConfig{
-		AllowedBaseImages: []string{core.DEFAULT_BASE_IMAGE},
-	}
-	defer func() { Cfg = prevCfg }()
-
-	dir := t.TempDir()
-
-	// 1. Non-instanced service challenge should NOT get openssh-server injected
-	nonInstanced := Challenge{
+func TestChallengeEnvRequiresDockerfileOrCompose(t *testing.T) {
+	// 1. Missing both Dockerfile and docker_compose should fail for non-static challenges.
+	emptyDir := t.TempDir()
+	missingBuild := Challenge{
 		Metadata: ChallengeMetadata{
-			Name:       "svc-plain",
+			Name:       "no-docker",
+			Flag:       "CTF{ok}",
+			Type:       core.BARE_CHALLENGE_TYPE_NAME,
+			Difficulty: "easy",
+		},
+		Env: ChallengeEnv{
+			Ports: []uint32{9000},
+		},
+	}
+	if err := missingBuild.ValidateRequiredFields(emptyDir); err == nil {
+		t.Fatalf("expected validation failure when neither Dockerfile nor docker_compose is provided")
+	}
+
+	// 2. Static challenge without Dockerfile or docker_compose should succeed.
+	staticChall := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:       "static-ok",
+			Flag:       "CTF{ok}",
+			Type:       core.STATIC_CHALLENGE_TYPE_NAME,
+			Difficulty: "easy",
+		},
+	}
+	if err := staticChall.ValidateRequiredFields(emptyDir); err != nil {
+		t.Fatalf("expected static challenge without Dockerfile to validate, got: %v", err)
+	}
+
+	// 3. Challenge with default Dockerfile in challenge root and omitted docker_context should succeed and default DockerCtx.
+	defaultDockerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(defaultDockerDir, core.DEFAULT_DOCKER_FILE), []byte("FROM ubuntu:24.04\n"), 0644); err != nil {
+		t.Fatalf("write default Dockerfile: %v", err)
+	}
+	defaultDockerChall := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:       "default-dockerfile",
 			Flag:       "CTF{ok}",
 			Type:       core.SERVICE_CHALLENGE_TYPE_NAME,
 			Difficulty: "easy",
@@ -134,51 +159,68 @@ func TestOpenSSHServerInjectionScopedToInstancedSSH(t *testing.T) {
 			Ports: []uint32{9000},
 		},
 	}
-	if err := nonInstanced.ValidateRequiredFields(dir); err != nil {
-		t.Fatalf("non-instanced service validate: %v", err)
+	if err := defaultDockerChall.ValidateRequiredFields(defaultDockerDir); err != nil {
+		t.Fatalf("expected default Dockerfile to validate, got: %v", err)
 	}
-	if slices.Contains(nonInstanced.Env.AptDeps, "openssh-server") {
-		t.Fatalf("did not expect openssh-server on non-instanced challenge, got %v", nonInstanced.Env.AptDeps)
-	}
-
-	// 2. Instanced non-SSH service challenge (port 9000, no port 22) should NOT get openssh-server injected
-	instancedNonSSH := Challenge{
-		Metadata: ChallengeMetadata{
-			Name:       "svc-inst-nonssh",
-			Flag:       "CTF{ok}",
-			Type:       core.SERVICE_CHALLENGE_TYPE_NAME,
-			Difficulty: "easy",
-			Instanced:  true,
-		},
-		Env: ChallengeEnv{
-			Ports: []uint32{9000},
-		},
-	}
-	if err := instancedNonSSH.ValidateRequiredFields(dir); err != nil {
-		t.Fatalf("instanced non-ssh validate: %v", err)
-	}
-	if slices.Contains(instancedNonSSH.Env.AptDeps, "openssh-server") {
-		t.Fatalf("did not expect openssh-server on instanced non-SSH challenge, got %v", instancedNonSSH.Env.AptDeps)
+	if defaultDockerChall.Env.DockerCtx != core.DEFAULT_DOCKER_FILE {
+		t.Fatalf("expected DockerCtx to default to %q, got %q", core.DEFAULT_DOCKER_FILE, defaultDockerChall.Env.DockerCtx)
 	}
 
-	// 3. Instanced SSH challenge (port 22) SHOULD get openssh-server injected
-	instancedSSH := Challenge{
+	// 4. Custom relative docker_context should validate; missing or escaping paths should fail.
+	customDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(customDir, "docker-file"), []byte("FROM ubuntu:24.04\n"), 0644); err != nil {
+		t.Fatalf("write custom Dockerfile: %v", err)
+	}
+	customEnv := ChallengeEnv{
+		Ports:     []uint32{9000},
+		DockerCtx: "docker-file",
+	}
+	if err := customEnv.ValidateRequiredFields(core.BARE_CHALLENGE_TYPE_NAME, customDir); err != nil {
+		t.Fatalf("expected custom docker_context to validate, got: %v", err)
+	}
+
+	for _, badCtx := range []string{"missing-dockerfile", "/etc/passwd", "../outside"} {
+		badEnv := ChallengeEnv{
+			Ports:     []uint32{9000},
+			DockerCtx: badCtx,
+		}
+		if err := badEnv.ValidateRequiredFields(core.BARE_CHALLENGE_TYPE_NAME, customDir); err == nil {
+			t.Fatalf("expected docker_context %q to fail validation", badCtx)
+		}
+	}
+
+	// 5. Web preset types (web:php:8.2:cli) should no longer be accepted.
+	webPreset := Challenge{
 		Metadata: ChallengeMetadata{
-			Name:       "svc-inst-ssh",
+			Name:       "web-preset",
 			Flag:       "CTF{ok}",
-			Type:       core.SERVICE_CHALLENGE_TYPE_NAME,
+			Type:       "web:php:8.2:cli",
 			Difficulty: "easy",
-			Instanced:  true,
 		},
 		Env: ChallengeEnv{
-			Ports: []uint32{core.SSH_PORT},
+			Ports:     []uint32{8080},
+			DockerCtx: "docker-file",
 		},
 	}
-	if err := instancedSSH.ValidateRequiredFields(dir); err != nil {
-		t.Fatalf("instanced ssh validate: %v", err)
+	if err := webPreset.ValidateRequiredFields(customDir); err == nil {
+		t.Fatalf("expected web preset type to fail validation")
 	}
-	if !slices.Contains(instancedSSH.Env.AptDeps, "openssh-server") {
-		t.Fatalf("expected openssh-server injected for instanced SSH challenge, got %v", instancedSSH.Env.AptDeps)
+
+	// 6. Plain web challenge with Dockerfile should succeed.
+	plainWeb := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:       "web-plain",
+			Flag:       "CTF{ok}",
+			Type:       core.WEB_CHALLENGE_TYPE_NAME,
+			Difficulty: "easy",
+		},
+		Env: ChallengeEnv{
+			Ports:     []uint32{8080},
+			DockerCtx: "docker-file",
+		},
+	}
+	if err := plainWeb.ValidateRequiredFields(customDir); err != nil {
+		t.Fatalf("expected plain web challenge with Dockerfile to validate, got: %v", err)
 	}
 }
 

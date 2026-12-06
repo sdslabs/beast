@@ -18,6 +18,7 @@ instanced = true              # Enable instancing
 instance_expiration = 300     # Optional: override default expiration (in seconds)
 
 [challenge.env]
+docker_context = "Dockerfile"
 ports = [9999]
 ```
 

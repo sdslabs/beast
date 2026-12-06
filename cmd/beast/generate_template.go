@@ -47,8 +47,7 @@ var generateTemplateCmd = &cobra.Command{
 		challengeCfg.Challenge.Metadata.Description = "Describe the challenge here"
 		challengeCfg.Challenge.Metadata.Points = 100
 		challengeCfg.Challenge.Env.StaticContentDir = ""
-		challengeCfg.Challenge.Env.BaseImage = core.DEFAULT_BASE_IMAGE
-		challengeCfg.Challenge.Env.RunCmd = "sleep infinity"
+		challengeCfg.Challenge.Env.DockerCtx = core.DEFAULT_DOCKER_FILE
 
 		var configfile bytes.Buffer
 		configfileTemplate, err := template.New("configfile").Parse(tools.CHALLENGE_CONFIG_FILE_TEMPLATE)
@@ -76,6 +75,12 @@ var generateTemplateCmd = &cobra.Command{
 		}
 		if closeErr != nil {
 			return fmt.Errorf("close challenge config: %w", closeErr)
+		}
+		if _, err := os.Stat(core.DEFAULT_DOCKER_FILE); os.IsNotExist(err) {
+			starterDockerfile := "FROM ubuntu:24.04\n\nEXPOSE 10000\n\nCMD [\"sleep\", \"infinity\"]\n"
+			if err := os.WriteFile(core.DEFAULT_DOCKER_FILE, []byte(starterDockerfile), 0644); err != nil {
+				return fmt.Errorf("create starter Dockerfile: %w", err)
+			}
 		}
 		if err := os.MkdirAll(core.PUBLIC, 0755); err != nil {
 			return fmt.Errorf("create public directory: %w", err)

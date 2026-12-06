@@ -31,17 +31,14 @@ Set `instanced = true` for a per-user challenge and `instance_expiration` to ove
 
 ## Container deployment
 
+Every non-`static` challenge must provide either a Dockerfile (via `docker_context` or a `Dockerfile` in the challenge root) or a `docker_compose` file.
+
 | Field | Behavior |
 | --- | --- |
 | `ports` | Container ports for a non-Compose challenge, such as `[8080]`. Beast allocates the host ports from the selected server's `port_range`. The first container port is the primary port for configurations that need one. |
-| `apt_deps`, `setup_scripts` | Packages and relative scripts used when Beast builds a generated image. The generated image runs `post-build.sh`, when present, at container startup. |
-| `run_cmd`, `entrypoint` | Startup command or relative entrypoint for a generated Dockerfile. Configure one of them. |
-| `service_path`, `xinetd_conf` | Relative executable and optional xinetd config for a service challenge. |
-| `web_root` | Relative root of a web application. |
-| `static_dir` | Relative public assets directory. Defaults to `public/` for containerized challenges. Static challenges use their root when this is absent. |
-| `base_image` | Base image for a generated image, subject to the server's allowlist. |
-| `docker_context` | Relative path to a custom Dockerfile. |
+| `docker_context` | Relative path to the challenge Dockerfile (defaults to `Dockerfile` if present in the challenge root). Required unless `docker_compose` is specified. |
 | `docker_compose` | Relative path to a Compose file. Publish host ports using environment variables such as `${APP_PORT}:8080`. Beast supplies the host values. |
+| `static_dir` | Relative public assets directory. Defaults to `public/` for containerized challenges. Static challenges use their root when this is absent. |
 | `traffic` | Port publishing protocol, such as `tcp` or `udp`. |
 
 Add environment variables through `[[challenge.env.var]]` entries with `key` and `value`. Set container resource overrides in `[resource]` using `cpu_shares`, `memory_limit` in bytes, `pids_limit`, and `cpuslimit`.

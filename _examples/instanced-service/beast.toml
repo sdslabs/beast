@@ -24,10 +24,8 @@ text = "The sample() function looks interesting..."
 points = 50
 
 [challenge.env]
+docker_context = "Dockerfile"
 ports = [9999]
-apt_deps = ["gcc"]
-setup_scripts = ["setup.sh"]
-service_path = "pwn"
 
 [resource]
 cpu_shares = 1024

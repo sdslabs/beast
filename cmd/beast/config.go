@@ -386,9 +386,6 @@ func tryCopyExampleConfig() error {
 	if configuration.BeastStaticUrl == "" {
 		configuration.BeastStaticUrl = "http://localhost:8080"
 	}
-	if len(configuration.AllowedBaseImages) == 0 {
-		configuration.AllowedBaseImages = []string{core.DEFAULT_BASE_IMAGE}
-	}
 	if len(configuration.AvailableServers) == 0 {
 		configuration.AvailableServers = map[string]config.AvailableServer{
 			core.LOCALHOST: {

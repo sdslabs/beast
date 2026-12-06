@@ -55,13 +55,13 @@ For more details on the features, refer to [Features](./docs/Features.md)
 
 As of now beast support the following type of challenges:
 
-- Service - A service hosted on beast container instance
-- Web - Web based challenges for various languages including PHP, Python, Node.js etc.
+- Service - A service hosted on a beast container instance (with an author-provided `Dockerfile` or `docker-compose.yml`).
+- Web - Web based challenges (with an author-provided `Dockerfile` or `docker-compose.yml`).
 - Static - Challenges with static files, this may include forensics challenges.
-- Bare - Highly customisable challenges.
-- Custom Dockerfile - Challenges that provide their own image build using `docker_context`.
+- Bare - Highly customisable challenges (with an author-provided `Dockerfile` or `docker-compose.yml`).
+- Dockerfile - Single-container challenges built from `docker_context` (or `Dockerfile`).
 - Docker Compose - Multi-service challenges that provide a Compose file using `docker_compose`.
-- Instanced - Per-user containers for supported service and Docker Compose configurations.
+- Instanced - Per-user containers for supported Dockerfile and Docker Compose configurations.
 
 ## Setup
 

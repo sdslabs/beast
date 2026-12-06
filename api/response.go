@@ -22,11 +22,6 @@ type HTTPAuthorizeResp struct {
 	Message string `json:"message" example:"Response message"`
 }
 
-type AvailableImagesResp struct {
-	Message string   `json:"message" example:"Available Base images."`
-	Images  []string `json:"images" example:"['ubuntu:24.04', 'ubuntu:22.04']"`
-}
-
 type PortsInUseResp struct {
 	MinPortValue uint32   `json:"port_min_value" example:"10000"`
 	MaxPortValue uint32   `json:"port_max_value" example:"20000"`

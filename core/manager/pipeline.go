@@ -20,6 +20,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const stagedComposeFileName = "docker-compose.yml"
+
 // Run the staging step for the pipeline, this functions assumes the
 // directory of the challenge wihch will be staged.
 func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error {
@@ -44,62 +46,33 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	challengeConfig := filepath.Join(contextDir, core.CHALLENGE_CONFIG_FILE_NAME)
 	log.Debugf("Reading challenge config from : %s", challengeConfig)
 
-	var dockerfileCtx, serviceConfig, dockerCompose string
-	dockerfileProvided := false
-
 	additionalCtx := make(map[string]string)
+	stagingCtx := make(map[string]string)
 	if config.Challenge.Env.DockerCompose != "" {
-		dockerCompose = filepath.Join(challengeDir, config.Challenge.Env.DockerCompose)
+		dockerCompose := filepath.Join(challengeDir, config.Challenge.Env.DockerCompose)
 		err := utils.ValidateFileExists(dockerCompose)
 		if err != nil {
 			return err
 		}
-		additionalCtx["docker-compose.yml"] = dockerCompose
+		additionalCtx[stagedComposeFileName] = dockerCompose
+		stagingCtx[stagedComposeFileName] = dockerCompose
 		log.Debug("Got docker-compose file from the challenge config")
 	} else {
-
-		if config.Challenge.Env.DockerCtx != "" {
-			dockerfileProvided = true
-			dockerfileCtx = filepath.Join(challengeDir, config.Challenge.Env.DockerCtx)
-			err := utils.ValidateFileExists(dockerfileCtx)
-			if err != nil {
-				return err
-			}
-			log.Debug("Got dockerfile context from the challenge config")
-		} else {
-			config.Challenge.Env.DockerCtx = core.DEFAULT_DOCKER_FILE
-			dockerfileCtx, err = GenerateChallengeDockerfileCtx(config)
-			if err != nil {
-				return err
-			}
-			log.Debug("Generated dockerfile context for the challenge")
+		dockerCtx := config.Challenge.Env.DockerCtx
+		if dockerCtx == "" {
+			dockerCtx = core.DEFAULT_DOCKER_FILE
 		}
-
-		if config.Challenge.Metadata.Type == core.SERVICE_CHALLENGE_TYPE_NAME {
-			if config.Challenge.Env.XinetdConf != "" {
-				serviceConfig = filepath.Join(challengeDir, config.Challenge.Env.XinetdConf)
-				err := utils.ValidateFileExists(serviceConfig)
-				if err != nil {
-					return err
-				}
-				additionalCtx[core.DEFAULT_XINETD_CONF_FILE] = serviceConfig
-			}
+		dockerfileCtx := filepath.Join(challengeDir, dockerCtx)
+		err := utils.ValidateFileExists(dockerfileCtx)
+		if err != nil {
+			return err
 		}
-		additionalCtx["Dockerfile"] = dockerfileCtx
+		stagingCtx[core.DEFAULT_DOCKER_FILE] = dockerfileCtx
+		log.Debug("Got dockerfile context from the challenge config")
 	}
 
-	// Here we try to add all the additional context that are required like xinetd.conf
-	// instead of mounting these files inside the container, since we want reproducibility
-	// in the docker build if we provide the tar file to author himself. Embedding these
-	// files inside the tar itself will make the tar build to be reproducible anywhere.
-	err = appendAdditionalFileContexts(additionalCtx, config)
-	if err != nil {
-		return fmt.Errorf("error while adding additional context : %s", err)
-	}
-
-	// Copy those additional contexts to the staging area, so we can provide them for
-	// user to download.
-	copyAdditionalContextToStaging(additionalCtx, stagingDir)
+	// Copy key build definitions to the staging area for inspection/deployment.
+	copyAdditionalContextToStaging(stagingCtx, stagingDir)
 
 	log.Debug("Copying Content to Static Folder")
 
@@ -115,9 +88,6 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 
 	log.Debug("Starting to build Tar file for the challenge to stage")
 
-	if dockerfileProvided {
-		delete(additionalCtx, "Dockerfile")
-	}
 	err = utils.Tar(contextDir, utils.Gzip, stagingDir, additionalCtx, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
 	if err != nil {
 		return err
@@ -131,6 +101,17 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 
 	log.Debugf("Staging for challenge %s complete", filepath.Base(challengeDir))
 	return nil
+}
+
+func readStagedComposePorts(stagingDir string) ([]string, error) {
+	ports, err := utils.ExtractPortsFromCompose(filepath.Join(stagingDir, stagedComposeFileName))
+	if err != nil {
+		return nil, fmt.Errorf("read staged Compose ports: %w", err)
+	}
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("staged Compose file does not declare a port variable")
+	}
+	return ports, nil
 }
 
 // Commit the challenge as a docker image removing the previously existing image
@@ -189,9 +170,13 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			return fmt.Errorf("error while setting placeholder ImageId for Docker Compose challenge: %s", err)
 		}
 	} else {
+		dockerCtx := config.Challenge.Env.DockerCtx
+		if dockerCtx == "" {
+			dockerCtx = core.DEFAULT_DOCKER_FILE
+		}
 		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
 			var buff *bytes.Buffer
-			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCtx, noCache)
+			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, dockerCtx, noCache)
 			if buff != nil {
 				logBytes = buff.Bytes()
 			} else {
@@ -205,7 +190,7 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			if err != nil {
 				return fmt.Errorf("error while checking if the challenge is staged on the remote server")
 			}
-			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, server)
+			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, dockerCtx, server, noCache)
 		}
 	}
 	// Create logs directory for the challenge in staging directory.
@@ -473,7 +458,7 @@ func syncChallengePortsInDB(challenge *database.Challenge, ports []uint32) error
 // The pipeline goes through the following stages:
 //
 //   - stageChallenge - Add the challenge to the staging area for beast creating
-//     a tar for the challenge with Dockerfile embedded into the context.
+//     a tar archive of the challenge build context.
 //     This challenge is then present in the staging area($BEAST_HOME/staging/challengeId/)
 //     for further steps in the pipeline.
 //
@@ -513,12 +498,9 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	} else {
 		config.Resources.ValidateRequiredFields()
 		if config.Challenge.Env.DockerCompose != "" {
-			ports, err := utils.ExtractPortsFromCompose(filepath.Join(challengeDir, "docker-compose.yml"))
+			ports, err := readStagedComposePorts(challengeDir)
 			if err != nil {
-				return fmt.Errorf("read staged Compose ports: %w", err)
-			}
-			if len(ports) == 0 {
-				return fmt.Errorf("staged Compose file does not declare a port variable")
+				return err
 			}
 			config.Challenge.Env.PortVariables = ports
 		}

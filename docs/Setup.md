@@ -17,7 +17,7 @@ The build installs `beast` in the directory reported by `go env GOBIN`, or in `b
 
 ```sh
 beast config --non-interactive
-# Review ~/.beast/config.toml. Set jwt_secret and replace any $HOME path placeholders.
+# Review ~/.beast/config.toml and set a unique jwt_secret.
 beast init --non-interactive
 beast run
 ```
@@ -53,6 +53,8 @@ For a host-installed Beast using the Compose dependencies, use `localhost` or `1
 ## Docker host and static server
 
 Local deployments use the Docker daemon selected by the environment or Docker context. When running Beast in a container, give it access to the daemon and set `BEAST_HOST_DIR` to the host path backing the mounted Beast data directory if the host and container paths differ.
+
+If `beast init` reports an unreachable Docker daemon, use `docker context ls` to find the selected context. On Linux, if `docker --context default info` confirms the native daemon is running, set `DOCKER_CONTEXT=default` in the repository's `.env` or in `~/.beast/.env`.
 
 Instanced Compose challenges require `hydra-net`. Run `scripts/provision/hydra-net-setup.sh` on the Docker host to provision the network and firewall rules. See the [challenge configuration reference](ChallConfig.md#instanced-compose-ssh).
 

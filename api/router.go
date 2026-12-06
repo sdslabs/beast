@@ -92,7 +92,6 @@ func initGinRouter() *gin.Engine {
 		{
 			infoGroup.GET("/challenge/:name", challengeInfoHandler)
 			infoGroup.GET("/challenges", challengesMetadataHandler)
-			// infoGroup.GET("/images/available", availableImagesHandler)
 			// infoGroup.GET("/ports/used", usedPortsInfoHandler)
 			infoGroup.GET("/user/:username", userInfoHandler)
 			infoGroup.GET("/users", getAllUsersInfoHandler)

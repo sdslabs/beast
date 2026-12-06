@@ -23,10 +23,7 @@ text = "simple_hint_2"
 points = 20
 
 [challenge.env]
-apt_deps = ["gcc"]
-setup_scripts = ["setup.sh"]
-xinetd_conf = "ctf.xinetd"
-service_path = "pwn"
+docker_context = "Dockerfile"
 ports = [10003]
 
 [resource]

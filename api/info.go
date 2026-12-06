@@ -13,7 +13,6 @@ import (
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
-	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/core/utils"
@@ -546,14 +545,6 @@ func challengesMetadataHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, availableChallenges)
 		return
 	}
-}
-
-// Returns available base images.
-func availableImagesHandler(c *gin.Context) {
-	c.JSON(http.StatusOK, AvailableImagesResp{
-		Message: "Available base images are",
-		Images:  cfg.Cfg.AllowedBaseImages,
-	})
 }
 
 // Handles route related to logs handling

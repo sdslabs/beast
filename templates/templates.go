@@ -8,7 +8,7 @@ ssh_key   = "{{.Author.SSHKey}}"                   # Required: Public SSH key fo
 
 [challenge.metadata]
 name            = "{{.Challenge.Metadata.Name}}"         # Required: Name of the challenge, should match directory name
-type            = "{{.Challenge.Metadata.Type}}"         # Required: Type of challenge -> [bare web:<lang>:<ver>:<framework> static service]
+type            = "{{.Challenge.Metadata.Type}}"         # Required: Type of challenge -> [bare web static service]
 dynamicFlag     = {{.Challenge.Metadata.DynamicFlag}}    # Dynamic flag or not -> [true/false]
 flag            = "{{.Challenge.Metadata.Flag}}"         # Challenge flag if dynamicFlag is false
 difficulty      = "{{.Challenge.Metadata.Difficulty}}"   # Specify the difficulty of the challenge
@@ -16,61 +16,8 @@ description     = "{{.Challenge.Metadata.Description}}"  # Challenge description
 points          = {{.Challenge.Metadata.Points}}         # Points awarded for solving
 
 [challenge.env]
-apt_deps         = []                                    # Custom apt-dependencies for challenge
-ports            = [10000]                               # Required (unless static): Ports to expose for the challenge
-setup_scripts    = []                                    # Setup scripts to run during image build
+docker_context   = "{{.Challenge.Env.DockerCtx}}"        # Required (unless docker_compose or static): Relative path to Dockerfile
+# docker_compose = "docker-compose.yml"                  # Alternative to docker_context for multi-container challenges
+ports            = [10000]                               # Required (unless docker_compose or static): Ports to expose for the challenge
 static_dir       = "{{.Challenge.Env.StaticContentDir}}" # Static directory to be served for the challenge
-base_image       = "{{.Challenge.Env.BaseImage}}"        # Base image for the challenge
-run_cmd          = "{{.Challenge.Env.RunCmd}}"           # Required for bare challenges: entrypoint command
-`
-
-var BEAST_DOCKERFILE_TEMPLATE string = `# Beast Dockerfile
-FROM {{.DockerBaseImage}}
-
-LABEL version="0.2"
-LABEL author="SDSLabs"
-
-RUN groupadd -g 1337 beast-grp
-RUN useradd -u 1337 -g 1337 -ms /bin/bash beast
-
-RUN apt-get -y update && apt-get -y upgrade{{if .AptDeps}} && apt-get -y install {{.AptDeps}}{{end}}
-
-{{if .Ports}}EXPOSE {{.Ports}} {{end}}
-VOLUME ["{{.MountVolume}}"]
-
-COPY . /challenge
-
-WORKDIR /challenge
-
-{{ range $key, $elem := .EnvironmentVariables}}
-ENV {{$key}} "{{$elem}}" 
-{{end}}
-
-RUN cd /challenge {{ range $index, $elem := .SetupScripts}} && \
-    chmod u+x {{$elem}} {{end}} {{ range $index, $elem := .SetupScripts}} && \
-    ./{{$elem}} {{end}}
-
-{{if not .Entrypoint}}
-RUN touch /entrypoint.sh && \
-    echo "#!/bin/bash" > /entrypoint.sh && \
-    echo "set -euxo pipefail" >> /entrypoint.sh && \
-    echo "if [ -f /challenge/post-build.sh ]; then" >> /entrypoint.sh && \
-    echo "    chmod u+x /challenge/post-build.sh && /challenge/post-build.sh" >> /entrypoint.sh && \
-    echo "fi" >> /entrypoint.sh && \
-    echo "cd /challenge" >> /entrypoint.sh && \
-    echo "if [ -d /challenge/public ]; then" >> /entrypoint.sh && \
-    echo "    chgrp beast-grp -R /challenge/public" >> /entrypoint.sh && \
-    echo "    chmod -R 755 /challenge/public" >> /entrypoint.sh && \
-    echo "fi" >> /entrypoint.sh && \
-{{if .SetupCommand}}    echo "{{.SetupCommand}}" >> /entrypoint.sh && {{end}}\
-{{if .XinetdService}}   echo "mv {{.XinetdConf}} /etc/xinetd.d/pwn_service" >> /entrypoint.sh && {{end}}\
-    echo {{if .RunRoot}}"exec /bin/bash -c \"{{.RunCmd}}\""{{else}} "exec su beast /bin/bash -c \"{{.RunCmd}}\"" {{end}} >> /entrypoint.sh && \
-    chmod u+x /entrypoint.sh
-{{else}}
-RUN chmod u+x {{.Entrypoint}}
-{{end}}
-WORKDIR /challenge
-RUN chmod 600 /challenge/beast.toml {{ range $index, $elem := .Executables}} && \
-    chmod +x {{$elem}} {{end}}
-ENTRYPOINT ["{{if .Entrypoint}}{{.Entrypoint}}{{else}}/entrypoint.sh{{end}}"]
 `

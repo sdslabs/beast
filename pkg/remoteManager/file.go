@@ -77,18 +77,25 @@ func StageChallRemote(server config.AvailableServer, challenge database.Challeng
 }
 
 // BuildImageFromTarContextRemote builds a Docker image from the tar context on the remote server.
-func BuildImageFromTarContextRemote(challengeName string, imageTag string, stagedDir string, server config.AvailableServer) ([]byte, string, error) {
+func BuildImageFromTarContextRemote(challengeName string, imageTag string, stagedDir string, dockerCtxFile string, server config.AvailableServer, noCache bool) ([]byte, string, error) {
 	remoteExtractPath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, challengeName)
 	_, err := RunCommandOnServer(server, fmt.Sprintf("mkdir -p %s && tar -xf %s -C %s", remoteExtractPath, stagedDir, remoteExtractPath))
 	if err != nil {
 		return []byte{}, "", fmt.Errorf("failed to extract tar: %s", err)
 	}
 	projectName := utils.ProjectNameNotInstanced(challengeName)
-	dockerBuildCmd := fmt.Sprintf("cd %s && docker build -t %s "+
+	extraArgs := ""
+	if dockerCtxFile != "" {
+		extraArgs += fmt.Sprintf(" -f '%s'", strings.ReplaceAll(dockerCtxFile, "'", `'\''`))
+	}
+	if noCache {
+		extraArgs += " --no-cache"
+	}
+	dockerBuildCmd := fmt.Sprintf("cd %s && docker build%s -t %s "+
 		"--label beast.challenge=%s "+
 		"--label com.sdslabs.beast.project=%s "+
 		"--label com.docker.compose.project=%s .",
-		remoteExtractPath, imageTag, challengeName, projectName, projectName)
+		remoteExtractPath, extraArgs, imageTag, challengeName, projectName, projectName)
 	output, err := RunCommandOnServer(server, dockerBuildCmd)
 	if err != nil {
 		return []byte{}, "", fmt.Errorf("failed to build docker image: %s\nOutput: %s", err, output)

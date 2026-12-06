@@ -90,8 +90,6 @@ const ( // chall actions
 const ( // chall env
 	MAX_PORT_PER_CHALL           uint32 = 3
 	BEAST_CHALLENGES_STATIC_PORT uint32 = 80
-	DEFAULT_BASE_IMAGE           string = "ubuntu:24.04"
-	DEFAULT_XINETD_CONF_FILE     string = "xinetd.conf"
 	BEAST_STATIC_AUTH_FILE       string = ".static.beast.htpasswd"
 	ALLOWED_MIN_PORT_VALUE       uint32 = 10000
 	ALLOWED_MAX_PORT_VALUE       uint32 = 20000
@@ -161,52 +159,6 @@ var USER_ROLES = map[string]string{
 
 // Available challenge types
 var AVAILABLE_CHALLENGE_TYPES = []string{STATIC_CHALLENGE_TYPE_NAME, SERVICE_CHALLENGE_TYPE_NAME, BARE_CHALLENGE_TYPE_NAME, WEB_CHALLENGE_TYPE_NAME}
-
-var DockerBaseImageForWebChall = map[string]map[string]map[string]string{
-	"php": {
-		"8.2": {
-			"cli":     "php:8.2-cli",
-			"apache":  "php:8.2-apache",
-			"fpm":     "php:8.2-fpm",
-			"nginx":   "php:8.2-fpm",
-			"default": "php:8.2-cli",
-		},
-		"default": {
-			"default": "php:8.2-cli",
-		},
-	},
-	"node": {
-		"20": {
-			"default": "node:20-bookworm",
-		},
-		"22": {
-			"default": "node:22-bookworm",
-		},
-		"default": {
-			"default": "node:20-bookworm",
-		},
-	},
-	"python": {
-		"3.11": {
-			"flask":   "python:3.11-bookworm",
-			"django":  "python:3.11-bookworm",
-			"default": "python:3.11-bookworm",
-		},
-		"3.12": {
-			"flask":   "python:3.12-bookworm",
-			"django":  "python:3.12-bookworm",
-			"default": "python:3.12-bookworm",
-		},
-		"default": {
-			"default": "python:3.12-bookworm",
-		},
-	},
-	"default": {
-		"default": {
-			"default": DEFAULT_BASE_IMAGE,
-		},
-	},
-}
 
 var USER_STATUS = map[string]string{
 	"ban":    "ban",

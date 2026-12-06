@@ -21,9 +21,7 @@ text = "simple_hint_2"
 points = 20
 
 [challenge.env]
-apt_deps = ["gcc", "socat"]
-setup_scripts = ["setup.sh"]
-run_cmd = "socat tcp-l:10005,fork,reuseaddr exec:./pwn"
+docker_context = "Dockerfile"
 ports = [10005]
 
 [resource]
