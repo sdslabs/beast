@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sdslabs/beastv4/core"
@@ -74,21 +75,30 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	// Copy key build definitions to the staging area for inspection/deployment.
 	copyAdditionalContextToStaging(stagingCtx, stagingDir)
 
-	log.Debug("Copying Content to Static Folder")
+	log.Debug("Staging static assets")
 
-	staticContentDir, err := GetStaticContentDir(challengeConfig, contextDir)
-	if err != nil {
-		return err
-	}
+	rawStaticDir := strings.TrimSpace(config.Challenge.Env.StaticContentDir)
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	subDirsToSkip := []string{filepath.Join(contextDir, core.HIDDEN)}
 
-	err = CopyToStaticContent(challengeName, staticContentDir)
-	if err != nil {
-		return err
+	if rawStaticDir != "" && cleanStaticDir != "." {
+		staticContentDir, err := GetStaticContentDir(challengeConfig, contextDir)
+		if err != nil {
+			return err
+		}
+		if err := CopyToStaticContent(challengeName, cleanStaticDir, staticContentDir); err != nil {
+			return err
+		}
+		subDirsToSkip = append(subDirsToSkip, staticContentDir, filepath.Join(contextDir, cleanStaticDir))
+	} else {
+		if err := stageDeclaredAssets(config.Challenge.Metadata.Assets, contextDir, stagingDir); err != nil {
+			return err
+		}
 	}
 
 	log.Debug("Starting to build Tar file for the challenge to stage")
 
-	err = utils.Tar(contextDir, utils.Gzip, stagingDir, additionalCtx, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
+	err = utils.Tar(contextDir, utils.Gzip, stagingDir, additionalCtx, subDirsToSkip)
 	if err != nil {
 		return err
 	}
@@ -320,23 +330,23 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 	}
 
 	staticMount := make(map[string]string)
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-	staticTarget := filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, relativeStaticContentDir)
-	if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-		relativePath := filepath.Join(core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-		files, err := os.ReadDir(filepath.Join(core.BEAST_GLOBAL_DIR, relativePath))
-		if err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("read staged static assets: %w", err)
+	rawStaticDir := strings.TrimSpace(config.Challenge.Env.StaticContentDir)
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if rawStaticDir != "" && cleanStaticDir != "." && filepath.IsLocal(cleanStaticDir) {
+		staticTarget := filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, cleanStaticDir)
+		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
+			relativePath := filepath.Join(core.BEAST_STAGING_DIR, challengeName, cleanStaticDir)
+			files, err := os.ReadDir(filepath.Join(core.BEAST_GLOBAL_DIR, relativePath))
+			if err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("read staged static assets: %w", err)
+			}
+			if len(files) > 0 {
+				staticMount[filepath.Join(core.BEAST_MOUNT_DIR, relativePath)] = staticTarget
+			}
+		} else {
+			staticMountDir := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, cleanStaticDir)
+			staticMount[staticMountDir] = staticTarget
 		}
-		if len(files) > 0 {
-			staticMount[filepath.Join(core.BEAST_MOUNT_DIR, relativePath)] = staticTarget
-		}
-	} else {
-		staticMountDir := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-		staticMount[staticMountDir] = staticTarget
 	}
 	log.Debugf("Static mount config for deploy : %s", staticMount)
 

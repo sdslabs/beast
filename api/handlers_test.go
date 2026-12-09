@@ -399,12 +399,25 @@ func TestServeAssetsSecurityAndRoots(t *testing.T) {
 	core.BEAST_GLOBAL_DIR = tmpGlobal
 	defer func() { core.BEAST_GLOBAL_DIR = prevGlobal }()
 
+	// 1. Challenge with static_dir = "" uses staging root and enforces assets allowlist without /static or /public fallbacks.
 	stagingDir := filepath.Join(tmpGlobal, core.BEAST_STAGING_DIR, "test-chall")
-	staticDir := filepath.Join(stagingDir, core.BEAST_STATIC_FOLDER)
-	if err := os.MkdirAll(staticDir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(stagingDir, "static"), 0755); err != nil {
 		t.Fatalf("mkdir static: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(stagingDir, "beast.toml"), []byte("secret"), 0644); err != nil {
+	if err := os.MkdirAll(filepath.Join(stagingDir, "public"), 0755); err != nil {
+		t.Fatalf("mkdir public: %v", err)
+	}
+	rootConfig := `
+[challenge.metadata]
+name = "test-chall"
+type = "static"
+flag = "CTF{ok}"
+assets = ["backdoor.png", "only_in_static.txt", "only_in_public.txt"]
+
+[challenge.env]
+static_dir = ""
+`
+	if err := os.WriteFile(filepath.Join(stagingDir, "beast.toml"), []byte(rootConfig), 0644); err != nil {
 		t.Fatalf("write beast.toml: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(stagingDir, ".env"), []byte("KEY=secret"), 0644); err != nil {
@@ -416,8 +429,14 @@ func TestServeAssetsSecurityAndRoots(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stagingDir, "secret.txt"), []byte("should not be served"), 0644); err != nil {
 		t.Fatalf("write secret.txt: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(staticDir, "readme.txt"), []byte("public ok"), 0644); err != nil {
-		t.Fatalf("write readme.txt: %v", err)
+	if err := os.WriteFile(filepath.Join(stagingDir, "backdoor.png"), []byte("png-ok"), 0644); err != nil {
+		t.Fatalf("write backdoor.png: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "static", "only_in_static.txt"), []byte("no-fallback"), 0644); err != nil {
+		t.Fatalf("write static fallback file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "public", "only_in_public.txt"), []byte("no-fallback"), 0644); err != nil {
+		t.Fatalf("write public fallback file: %v", err)
 	}
 
 	router := gin.New()
@@ -432,18 +451,79 @@ func TestServeAssetsSecurityAndRoots(t *testing.T) {
 		}
 	}
 
-	reqRoot := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=test-chall&asset=secret.txt", nil)
-	wRoot := httptest.NewRecorder()
-	router.ServeHTTP(wRoot, reqRoot)
-	if wRoot.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for file only in staging root, got %d: %s", wRoot.Code, wRoot.Body.String())
+	// File present in staging root but omitted from assets must be rejected.
+	reqUnlisted := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=test-chall&asset=secret.txt", nil)
+	wUnlisted := httptest.NewRecorder()
+	router.ServeHTTP(wUnlisted, reqUnlisted)
+	if wUnlisted.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for file not in assets list, got %d: %s", wUnlisted.Code, wUnlisted.Body.String())
 	}
 
-	reqOK := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=test-chall&asset=readme.txt", nil)
+	// Files placed only under static/ or public/ must NOT be served as fallbacks.
+	for _, fallbackAsset := range []string{"only_in_static.txt", "only_in_public.txt"} {
+		reqFB := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=test-chall&asset="+url.QueryEscape(fallbackAsset), nil)
+		wFB := httptest.NewRecorder()
+		router.ServeHTTP(wFB, reqFB)
+		if wFB.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 (no fallback) for %q, got %d: %s", fallbackAsset, wFB.Code, wFB.Body.String())
+		}
+	}
+
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=test-chall&asset=backdoor.png", nil)
 	wOK := httptest.NewRecorder()
 	router.ServeHTTP(wOK, reqOK)
-	if wOK.Code != http.StatusOK || wOK.Body.String() != "public ok" {
-		t.Fatalf("expected 200 with 'public ok', got %d: %s", wOK.Code, wOK.Body.String())
+	if wOK.Code != http.StatusOK || wOK.Body.String() != "png-ok" {
+		t.Fatalf("expected 200 with 'png-ok', got %d: %s", wOK.Code, wOK.Body.String())
+	}
+
+	// 2. Challenge with non-empty static_dir resolves files strictly relative to static_dir.
+	customStagingDir := filepath.Join(tmpGlobal, core.BEAST_STAGING_DIR, "custom-chall")
+	customFilesDir := filepath.Join(customStagingDir, "files", "nested")
+	if err := os.MkdirAll(customFilesDir, 0755); err != nil {
+		t.Fatalf("mkdir custom files: %v", err)
+	}
+	customConfig := `
+[challenge.metadata]
+name = "custom-chall"
+type = "service"
+flag = "CTF{ok}"
+assets = ["nested/bin.elf", "root_only.txt"]
+
+[challenge.env]
+static_dir = "files"
+`
+	if err := os.WriteFile(filepath.Join(customStagingDir, "beast.toml"), []byte(customConfig), 0644); err != nil {
+		t.Fatalf("write custom beast.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(customFilesDir, "bin.elf"), []byte("elf-ok"), 0644); err != nil {
+		t.Fatalf("write nested/bin.elf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(customStagingDir, "files", "other.txt"), []byte("unlisted"), 0644); err != nil {
+		t.Fatalf("write other.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(customStagingDir, "root_only.txt"), []byte("outside-static-dir"), 0644); err != nil {
+		t.Fatalf("write root_only.txt: %v", err)
+	}
+
+	reqCustomOK := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=custom-chall&asset=nested/bin.elf", nil)
+	wCustomOK := httptest.NewRecorder()
+	router.ServeHTTP(wCustomOK, reqCustomOK)
+	if wCustomOK.Code != http.StatusOK || wCustomOK.Body.String() != "elf-ok" {
+		t.Fatalf("expected 200 with 'elf-ok', got %d: %s", wCustomOK.Code, wCustomOK.Body.String())
+	}
+
+	reqCustomUnlisted := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=custom-chall&asset=other.txt", nil)
+	wCustomUnlisted := httptest.NewRecorder()
+	router.ServeHTTP(wCustomUnlisted, reqCustomUnlisted)
+	if wCustomUnlisted.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unlisted file inside static_dir, got %d: %s", wCustomUnlisted.Code, wCustomUnlisted.Body.String())
+	}
+
+	reqCustomOutside := httptest.NewRequest(http.MethodGet, "/api/info/download?challenge=custom-chall&asset=root_only.txt", nil)
+	wCustomOutside := httptest.NewRecorder()
+	router.ServeHTTP(wCustomOutside, reqCustomOutside)
+	if wCustomOutside.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for file outside static_dir, got %d: %s", wCustomOutside.Code, wCustomOutside.Body.String())
 	}
 }
 

@@ -17,7 +17,7 @@ import (
 var generateTemplateCmd = &cobra.Command{
 	Use:   "new",
 	Short: "generate config file",
-	Long:  "generate basic challenge config and public directory ",
+	Long:  "generate basic challenge config and starter Dockerfile",
 
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -81,9 +81,6 @@ var generateTemplateCmd = &cobra.Command{
 			if err := os.WriteFile(core.DEFAULT_DOCKER_FILE, []byte(starterDockerfile), 0644); err != nil {
 				return fmt.Errorf("create starter Dockerfile: %w", err)
 			}
-		}
-		if err := os.MkdirAll(core.PUBLIC, 0755); err != nil {
-			return fmt.Errorf("create public directory: %w", err)
 		}
 		complete = true
 		log.Debug("beast.toml generated for the challenge")

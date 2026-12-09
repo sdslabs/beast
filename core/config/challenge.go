@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/pkg/cr"
@@ -50,7 +51,7 @@ func (Metadata *ChallengeMetadata) PopulateChallengeMetadata() {
 
 func (Env *ChallengeEnv) PopulateChallengeEnv() {
 	Env.Ports = []uint32{}
-	Env.StaticContentDir = "StaticContentDir"
+	Env.StaticContentDir = ""
 	Env.DockerCtx = core.DEFAULT_DOCKER_FILE
 }
 
@@ -92,12 +93,49 @@ type Challenge struct {
 	Env      ChallengeEnv      `toml:"env"`
 }
 
+func (config *Challenge) validateAssets(challdir string) error {
+	assetRoot := challdir
+	staticDir := strings.TrimSpace(config.Env.StaticContentDir)
+	if staticDir != "" {
+		if filepath.IsAbs(staticDir) {
+			return fmt.Errorf("static content directory path should be relative to challenge directory root")
+		}
+		resolvedDir, err := utils.ResolvePathWithin(challdir, filepath.Clean(filepath.FromSlash(staticDir)))
+		if err != nil {
+			return fmt.Errorf("invalid static_dir %q: %w", config.Env.StaticContentDir, err)
+		}
+		if err := utils.ValidateDirExists(resolvedDir); err != nil {
+			return err
+		}
+		assetRoot = resolvedDir
+	}
+
+	for _, asset := range utils.CleanStringSlice(config.Metadata.Assets) {
+		cleanAsset := filepath.Clean(filepath.FromSlash(asset))
+		resolvedAsset, err := utils.ResolvePathWithin(assetRoot, cleanAsset)
+		if err != nil {
+			return fmt.Errorf("invalid asset %q in static_dir %q: %w", asset, config.Env.StaticContentDir, err)
+		}
+		if err := utils.ValidateFileExists(resolvedAsset); err != nil {
+			return fmt.Errorf("declared asset %q not found in static_dir %q: %w", asset, config.Env.StaticContentDir, err)
+		}
+	}
+	return nil
+}
+
 func (config *Challenge) ValidateRequiredFields(challdir string) error {
 	err, staticChall := config.Metadata.ValidateRequiredFields()
 	if err != nil {
 		log.Debugf("Error while validating `ChallengeMetadata`'s required fields : %s", err.Error())
 		return err
-	} else if staticChall {
+	}
+
+	if err := config.validateAssets(challdir); err != nil {
+		log.Debugf("Error while validating challenge static_dir/assets : %s", err.Error())
+		return err
+	}
+
+	if staticChall {
 		log.Debugf("Challenge provided is a static challenge.")
 		return nil
 	}
@@ -260,11 +298,15 @@ func (config *ChallengeEnv) GetDefaultPort() uint32 {
 // Non-static challenges must provide either a Dockerfile (via docker_context or Dockerfile in
 // the challenge directory) or a docker_compose file.
 func (config *ChallengeEnv) ValidateRequiredFields(challType string, challdir string) error {
-	if config.StaticContentDir != "" {
-		if filepath.IsAbs(config.StaticContentDir) {
+	if staticDir := strings.TrimSpace(config.StaticContentDir); staticDir != "" {
+		if filepath.IsAbs(staticDir) {
 			return fmt.Errorf("static content directory path should be relative to challenge directory root")
 		}
-		if err := utils.ValidateDirExists(filepath.Join(challdir, config.StaticContentDir)); err != nil {
+		resolvedDir, err := utils.ResolvePathWithin(challdir, filepath.Clean(filepath.FromSlash(staticDir)))
+		if err != nil {
+			return fmt.Errorf("invalid static_dir %q: %w", config.StaticContentDir, err)
+		}
+		if err := utils.ValidateDirExists(resolvedDir); err != nil {
 			return err
 		}
 	}

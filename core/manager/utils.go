@@ -399,22 +399,23 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 	return nil
 }
 
-// Provides the Static Content Folder Name from the config
+// GetStaticContentDir returns the static asset root directory configured by challenge.env.static_dir,
+// or contextDir itself when static_dir is empty.
 func GetStaticContentDir(configFile, contextDir string) (string, error) {
 	var config cfg.BeastChallengeConfig
 	_, err := toml.DecodeFile(configFile, &config)
 	if err != nil {
 		return "", fmt.Errorf("error while decoding file : %s", configFile)
 	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		defaultPath := filepath.Join(contextDir, core.PUBLIC)
-		if _, err := os.Lstat(defaultPath); os.IsNotExist(err) {
-			return defaultPath, nil
-		}
-		relativeStaticContentDir = core.PUBLIC
+	rawStaticDir := strings.TrimSpace(config.Challenge.Env.StaticContentDir)
+	if rawStaticDir == "" {
+		return filepath.Abs(contextDir)
 	}
-	return utils.ResolvePathWithin(contextDir, relativeStaticContentDir)
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if cleanStaticDir == "." {
+		return filepath.Abs(contextDir)
+	}
+	return utils.ResolvePathWithin(contextDir, cleanStaticDir)
 }
 
 // Takes and save the data to transaction table
@@ -451,22 +452,60 @@ func LogTransaction(identifier string, action string, authorization string) erro
 	return err
 }
 
-// Copies the Static content to the staging/static/folder
-func CopyToStaticContent(challengeName, staticContentDir string) error {
-	dirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-	err := utils.CreateIfNotExistDir(dirPath)
-	if err != nil {
+func stageDeclaredAssets(assets []string, srcRoot, dstRoot string) error {
+	if err := utils.CreateIfNotExistDir(dstRoot); err != nil {
+		return fmt.Errorf("create staged asset root %s: %w", dstRoot, err)
+	}
+	for _, asset := range utils.CleanStringSlice(assets) {
+		cleanAsset := filepath.Clean(filepath.FromSlash(asset))
+		srcPath, err := utils.ResolvePathWithin(srcRoot, cleanAsset)
+		if err != nil {
+			return fmt.Errorf("resolve asset %q: %w", asset, err)
+		}
+		if err := utils.ValidateFileExists(srcPath); err != nil {
+			return fmt.Errorf("asset %q does not exist in %s: %w", asset, srcRoot, err)
+		}
+		dstPath := filepath.Join(dstRoot, cleanAsset)
+		if err := utils.CreateIfNotExistDir(filepath.Dir(dstPath)); err != nil {
+			return fmt.Errorf("create staged asset parent dir for %q: %w", asset, err)
+		}
+		if err := utils.CopyFile(srcPath, dstPath); err != nil {
+			return fmt.Errorf("copy staged asset %q: %w", asset, err)
+		}
+	}
+	return nil
+}
+
+// CopyToStaticContent copies a configured static_dir subdirectory into staging/<challenge>/<static_dir>.
+func CopyToStaticContent(challengeName, staticDirRel, staticContentDir string) error {
+	rawStaticDir := strings.TrimSpace(staticDirRel)
+	if rawStaticDir == "" {
+		return nil
+	}
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if cleanStaticDir == "." {
+		return nil
+	}
+	if !filepath.IsLocal(cleanStaticDir) {
+		return fmt.Errorf("invalid static_dir %q", staticDirRel)
+	}
+
+	stagingRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
+	dirPath := filepath.Join(stagingRoot, cleanStaticDir)
+	if utils.ValidateDirExists(dirPath) == nil {
+		if err := utils.RemoveDirRecursively(dirPath); err != nil {
+			return fmt.Errorf("clean existing staged static_dir: %w", err)
+		}
+	}
+	if err := utils.CreateIfNotExistDir(dirPath); err != nil {
 		return fmt.Errorf("error while copying static content : %v", err)
 	}
 
-	err = utils.ValidateDirExists(staticContentDir)
-	if err != nil {
-		log.Warnf("%s : There is no static directory inside challenge, skipping copy.", challengeName)
-		return nil
+	if err := utils.ValidateDirExists(staticContentDir); err != nil {
+		return fmt.Errorf("static_dir %q does not exist: %w", staticDirRel, err)
 	}
 
-	err = utils.CopyDirectory(staticContentDir, dirPath)
-	return err
+	return utils.CopyDirectory(staticContentDir, dirPath)
 }
 
 func GetAvailableChallenges() ([]string, error) {

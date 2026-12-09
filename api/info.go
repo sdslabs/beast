@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gin-gonic/gin"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
@@ -1023,21 +1024,6 @@ func tagHandler(c *gin.Context) {
 	})
 }
 
-func isSensitiveAssetPath(cleanAsset string) bool {
-	lowerPath := strings.ToLower(filepath.ToSlash(cleanAsset))
-	base := filepath.Base(lowerPath)
-	return strings.HasSuffix(base, ".toml") ||
-		strings.HasSuffix(base, ".tar.gz") ||
-		base == ".env" ||
-		base == "check.sh" ||
-		base == "dockerfile" ||
-		base == "docker-compose.yml" ||
-		base == "docker-compose.yaml" ||
-		base == "xinetd.conf" ||
-		strings.HasPrefix(base, "dockerfile.") ||
-		strings.HasPrefix(base, ".env.")
-}
-
 // @Summary Download a published challenge asset
 // @Tags info
 // @Produce application/octet-stream
@@ -1048,45 +1034,60 @@ func isSensitiveAssetPath(cleanAsset string) bool {
 // @Failure 403 {object} api.HTTPErrorResp
 // @Router /api/info/download [get]
 func serveAssets(c *gin.Context) {
-	challenge := filepath.Base(strings.TrimSpace(c.Query("challenge")))
+	challenge := strings.TrimSpace(c.Query("challenge"))
 	rawAsset := strings.TrimSpace(c.Query("asset"))
-	if challenge == "" || challenge == "." || challenge == ".." || rawAsset == "" {
+	if challenge == "" || !filepath.IsLocal(challenge) || strings.ContainsAny(challenge, `/\`) || challenge == "." || rawAsset == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "challenge and asset parameters are required"})
 		return
 	}
 
 	cleanAsset := filepath.Clean(filepath.FromSlash(rawAsset))
-	if filepath.IsAbs(cleanAsset) || cleanAsset == "." || cleanAsset == ".." || strings.HasPrefix(cleanAsset, ".."+string(filepath.Separator)) {
+	if !filepath.IsLocal(cleanAsset) || cleanAsset == "." {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid asset path"})
 		return
 	}
 
-	if isSensitiveAssetPath(cleanAsset) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Access denied"})
+	challengeStagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge)
+	configPath := filepath.Join(challengeStagingDir, core.CHALLENGE_CONFIG_FILE_NAME)
+	if fileUtils.ValidateFileExists(configPath) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
 		return
 	}
 
-	assetRoots := []string{
-		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge, core.BEAST_STATIC_FOLDER),
-		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge, core.PUBLIC),
+	var challConfig config.BeastChallengeConfig
+	if _, err := toml.DecodeFile(configPath, &challConfig); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load challenge configuration"})
+		return
 	}
 
-	var targetPath string
-	for _, rootDir := range assetRoots {
-		candidate, err := fileUtils.ResolvePathWithin(rootDir, cleanAsset)
-		if err != nil {
-			continue
-		}
-		if isSensitiveAssetPath(candidate) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Access denied"})
-			return
-		}
-		if fileUtils.ValidateFileExists(candidate) == nil {
-			targetPath = candidate
+	allowed := false
+	for _, asset := range fileUtils.CleanStringSlice(challConfig.Challenge.Metadata.Assets) {
+		if filepath.Clean(filepath.FromSlash(asset)) == cleanAsset {
+			allowed = true
 			break
 		}
 	}
-	if targetPath == "" {
+	if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Requested file is not listed in challenge assets"})
+		return
+	}
+
+	rootDir := challengeStagingDir
+	if staticDir := strings.TrimSpace(challConfig.Challenge.Env.StaticContentDir); staticDir != "" {
+		resolvedRoot, err := fileUtils.ResolvePathWithin(challengeStagingDir, filepath.Clean(filepath.FromSlash(staticDir)))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
+			return
+		}
+		rootDir = resolvedRoot
+	}
+
+	targetPath, err := fileUtils.ResolvePathWithin(rootDir, cleanAsset)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
+		return
+	}
+	if fileUtils.ValidateFileExists(targetPath) != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
 		return
 	}

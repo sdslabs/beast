@@ -35,8 +35,6 @@ const ( //names
 	DEFAULT_DOCKER_FILE         string = "Dockerfile"
 	BEAST_REMOTE_CHALLENGE_DIR  string = "challenges"
 	BEAST_STATIC_CONTAINER_NAME string = "beast-static"
-	BEAST_STATIC_FOLDER         string = "static"
-	PUBLIC                      string = "public"
 	HIDDEN                      string = ".hidden"
 	ISSUER                      string = "beast-sds"
 	DELIMITER                   string = "::::"

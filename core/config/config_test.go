@@ -291,3 +291,86 @@ func TestValidateConfigUnauthenticatedMailNoFalseWarning(t *testing.T) {
 		t.Fatalf("unexpected mail warning with From/SMTPHost/SMTPPort set: %s", buf.String())
 	}
 }
+
+func TestChallengeAssetsAndStaticDirValidation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "public"), 0755); err != nil {
+		t.Fatalf("mkdir public: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "public", "only_public.txt"), []byte("nope"), 0644); err != nil {
+		t.Fatalf("write only_public.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "backdoor.png"), []byte("ok"), 0644); err != nil {
+		t.Fatalf("write backdoor.png: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "dist"), 0755); err != nil {
+		t.Fatalf("mkdir dist: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dist", "bundle.zip"), []byte("zip"), 0644); err != nil {
+		t.Fatalf("write bundle.zip: %v", err)
+	}
+
+	// Empty static_dir looks in challenge root and succeeds when asset exists there.
+	okRoot := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:   "static-root",
+			Flag:   "CTF{ok}",
+			Type:   core.STATIC_CHALLENGE_TYPE_NAME,
+			Assets: []string{"backdoor.png"},
+		},
+		Env: ChallengeEnv{
+			StaticContentDir: "",
+		},
+	}
+	if err := okRoot.ValidateRequiredFields(dir); err != nil {
+		t.Fatalf("expected asset in challenge root to validate, got: %v", err)
+	}
+
+	// Empty static_dir must NOT fall back to public/ for asset resolution.
+	noPublicFallback := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:   "static-no-fallback",
+			Flag:   "CTF{ok}",
+			Type:   core.STATIC_CHALLENGE_TYPE_NAME,
+			Assets: []string{"only_public.txt"},
+		},
+		Env: ChallengeEnv{
+			StaticContentDir: "",
+		},
+	}
+	if err := noPublicFallback.ValidateRequiredFields(dir); err == nil {
+		t.Fatalf("expected validation failure when asset only exists in public/ with static_dir=\"\"")
+	}
+
+	// Non-empty static_dir resolves assets relative to static_dir.
+	okCustomDir := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:   "static-dist",
+			Flag:   "CTF{ok}",
+			Type:   core.STATIC_CHALLENGE_TYPE_NAME,
+			Assets: []string{"bundle.zip"},
+		},
+		Env: ChallengeEnv{
+			StaticContentDir: "dist",
+		},
+	}
+	if err := okCustomDir.ValidateRequiredFields(dir); err != nil {
+		t.Fatalf("expected asset in static_dir=\"dist\" to validate, got: %v", err)
+	}
+
+	// Escaping static_dir or asset path must fail validation.
+	escapingAsset := Challenge{
+		Metadata: ChallengeMetadata{
+			Name:   "static-escape",
+			Flag:   "CTF{ok}",
+			Type:   core.STATIC_CHALLENGE_TYPE_NAME,
+			Assets: []string{"../backdoor.png"},
+		},
+		Env: ChallengeEnv{
+			StaticContentDir: "dist",
+		},
+	}
+	if err := escapingAsset.ValidateRequiredFields(dir); err == nil {
+		t.Fatalf("expected escaping asset path to fail validation")
+	}
+}
