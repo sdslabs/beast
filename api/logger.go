@@ -90,9 +90,8 @@ func isSensitivePayloadPath(path string) bool {
 	return false
 }
 
-// isPayloadLoggingEnabled returns true if HTTP payload logging is enabled.
-// If LOG_HTTP_PAYLOADS is explicitly set to false/0/no in the environment or .env,
-// it returns false (even if DEBUG mode is enabled).
+// isPayloadLoggingEnabled returns true only when LOG_HTTP_PAYLOADS is explicitly
+// enabled (true/1/yes) in the environment or a .env file.
 func isPayloadLoggingEnabled() bool {
 	// 1. Check explicit OS environment variable first
 	if envVal := os.Getenv("LOG_HTTP_PAYLOADS"); envVal != "" {
@@ -133,8 +132,7 @@ func isPayloadLoggingEnabled() bool {
 		}
 	}
 
-	// 3. Fallback to DEBUG mode only if LOG_HTTP_PAYLOADS was not specified anywhere
-	return os.Getenv("DEBUG") != ""
+	return false
 }
 
 // ginLoggerMiddleware returns a Gin logging middleware that dims OPTIONS requests.

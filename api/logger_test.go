@@ -5,10 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sdslabs/beastv4/core"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -69,6 +71,30 @@ func TestRequestResponseLoggerPayloads(t *testing.T) {
 		request("/ordinary", "private-disabled")
 		if !strings.Contains(output.String(), "Status: 400") || strings.Contains(output.String(), "private-disabled") {
 			t.Fatal("expected error metadata and no disabled payload preview")
+		}
+	})
+
+	t.Run("does not enable payloads via DEBUG alone", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		tmpDir := t.TempDir()
+		if err := os.Chdir(tmpDir); err != nil {
+			t.Fatalf("chdir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		prevGlobal := core.BEAST_GLOBAL_DIR
+		core.BEAST_GLOBAL_DIR = tmpDir
+		t.Cleanup(func() { core.BEAST_GLOBAL_DIR = prevGlobal })
+
+		t.Setenv("LOG_HTTP_PAYLOADS", "")
+		t.Setenv("DEBUG", "1")
+		output.Reset()
+		request("/ordinary", "private-debug")
+		if !strings.Contains(output.String(), "Status: 400") || strings.Contains(output.String(), "private-debug") {
+			t.Fatal("expected error metadata and no payload preview when only DEBUG is set")
 		}
 	})
 }
