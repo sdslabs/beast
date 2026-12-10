@@ -1,7 +1,7 @@
 [author]
 name = "beast-admin"
 email = "admin@beast.local"
-ssh_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ"
+ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "instanced-service"

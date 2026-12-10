@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/sdslabs/beastv4/core"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestValidateGitConfig(t *testing.T) {
@@ -372,5 +375,58 @@ func TestChallengeAssetsAndStaticDirValidation(t *testing.T) {
 	}
 	if err := escapingAsset.ValidateRequiredFields(dir); err == nil {
 		t.Fatalf("expected escaping asset path to fail validation")
+	}
+}
+
+func TestAuthorValidateRequiredFields(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("create ssh public key: %v", err)
+	}
+	validKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	validAuthor := Author{
+		Email:  "  author@example.com  ",
+		SSHKey: "  " + validKey + "\n",
+	}
+	if err := validAuthor.ValidateRequiredFields(); err != nil {
+		t.Fatalf("expected valid author to pass validation, got: %v", err)
+	}
+	if validAuthor.Name != core.DEFAULT_AUTHOR_NAME {
+		t.Fatalf("expected default author name %q, got %q", core.DEFAULT_AUTHOR_NAME, validAuthor.Name)
+	}
+	if validAuthor.Email != "author@example.com" || validAuthor.SSHKey != validKey {
+		t.Fatalf("expected email and ssh_key to be trimmed, got email=%q ssh_key=%q", validAuthor.Email, validAuthor.SSHKey)
+	}
+
+	invalidEmail := Author{
+		Name:   "Alice",
+		Email:  "not-an-email",
+		SSHKey: validKey,
+	}
+	if err := invalidEmail.ValidateRequiredFields(); err == nil {
+		t.Fatalf("expected invalid email to fail validation")
+	}
+
+	invalidKey := Author{
+		Name:   "Alice",
+		Email:  "alice@example.com",
+		SSHKey: "ssh-rsa AAAAB3NzaC1y",
+	}
+	if err := invalidKey.ValidateRequiredFields(); err == nil {
+		t.Fatalf("expected invalid ssh_key to fail validation")
+	}
+
+	multilineKey := Author{
+		Name:   "Alice",
+		Email:  "alice@example.com",
+		SSHKey: validKey + "\n" + validKey,
+	}
+	if err := multilineKey.ValidateRequiredFields(); err == nil {
+		t.Fatalf("expected multiline ssh_key to fail validation")
 	}
 }

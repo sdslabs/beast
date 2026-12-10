@@ -71,8 +71,8 @@ func (config *BeastChallengeConfig) ValidateRequiredFields(challdir string) erro
 
 	config.Resources.ValidateRequiredFields()
 
-	for _, maintainer := range config.Maintainers {
-		err = maintainer.ValidateRequiredFields()
+	for i := range config.Maintainers {
+		err = config.Maintainers[i].ValidateRequiredFields()
 		if err != nil {
 			log.Debugf("Error while validating `Maintainer`'s required fields : %s", err.Error())
 			return err
@@ -436,8 +436,19 @@ type Author struct {
 }
 
 func (config *Author) ValidateRequiredFields() error {
+	config.Email = strings.TrimSpace(config.Email)
+	config.SSHKey = strings.TrimSpace(config.SSHKey)
+
 	if config.Email == "" || config.SSHKey == "" {
 		return errors.New("Challenge `email` and `ssh_key` are required")
+	}
+
+	if err := utils.ValidateEmail(config.Email); err != nil {
+		return fmt.Errorf("invalid challenge author email: %w", err)
+	}
+
+	if err := utils.ValidateSSHPublicKey(config.SSHKey); err != nil {
+		return fmt.Errorf("invalid challenge author ssh_key: %w", err)
 	}
 
 	if config.Name == "" {
