@@ -141,6 +141,12 @@ type DynamicFlag struct {
 // It returns an error if anything wrong happen during the
 // transaction.
 func CreateChallengeEntry(challenge *Challenge) error {
+	if err := utils.ValidateChallengeName(challenge.Name); err != nil {
+		return fmt.Errorf("invalid challenge name: %w", err)
+	}
+	if err := validateStoredContainerID(challenge.ContainerId, true); err != nil {
+		return fmt.Errorf("invalid container id: %w", err)
+	}
 
 	DBMux.Lock()
 	defer DBMux.Unlock()
@@ -350,6 +356,26 @@ func UpdateUserChallengeTries(userID uint, challengeID uint) error {
 
 // Update an entry for the challenge in the Challenge table
 func UpdateChallenge(chall *Challenge, m map[string]interface{}) error {
+	for k, v := range m {
+		switch strings.ToLower(k) {
+		case "name":
+			name, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid challenge name type")
+			}
+			if err := utils.ValidateChallengeName(name); err != nil {
+				return fmt.Errorf("invalid challenge name: %w", err)
+			}
+		case "containerid", "container_id":
+			cid, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid container id type")
+			}
+			if err := validateStoredContainerID(cid, false); err != nil {
+				return fmt.Errorf("invalid container id: %w", err)
+			}
+		}
+	}
 
 	DBMux.Lock()
 	defer DBMux.Unlock()
@@ -364,6 +390,17 @@ func UpdateChallenge(chall *Challenge, m map[string]interface{}) error {
 // entry which includes the error in case the challenge already does not exist in the
 // database.
 func BatchUpdateChallenge(whereMap map[string]interface{}, chall Challenge) error {
+	if chall.Name != "" {
+		if err := utils.ValidateChallengeName(chall.Name); err != nil {
+			return fmt.Errorf("invalid challenge name: %w", err)
+		}
+	}
+	if chall.ContainerId != "" {
+		if err := validateStoredContainerID(chall.ContainerId, false); err != nil {
+			return fmt.Errorf("invalid container id: %w", err)
+		}
+	}
+
 	var challenge Challenge
 
 	DBMux.Lock()
@@ -601,6 +638,62 @@ func updateScripts(users []*User) {
 	}
 }
 
+func validateStoredContainerID(containerID string, allowEmpty bool) error {
+	if containerID == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("container id cannot be empty")
+	}
+	if strings.HasPrefix(containerID, core.CONTAINER_NA) {
+		if err := utils.ValidateChallengeName(containerID); err != nil {
+			return fmt.Errorf("invalid temporary container id %q: %w", containerID, err)
+		}
+		return nil
+	}
+	return utils.ValidateContainerID(containerID)
+}
+
+func renderSSHLoginScript(user *User, challs []Challenge) ([]byte, error) {
+	if user == nil {
+		return nil, fmt.Errorf("user cannot be nil")
+	}
+
+	mapOfChall := make(map[string]string)
+
+	for _, chall := range challs {
+		if err := utils.ValidateChallengeName(chall.Name); err != nil {
+			return nil, fmt.Errorf("refusing to render SSH script for invalid challenge name %q: %w", chall.Name, err)
+		}
+		if strings.HasPrefix(chall.ContainerId, core.CONTAINER_NA) {
+			continue
+		}
+		if err := utils.ValidateContainerID(chall.ContainerId); err != nil {
+			return nil, fmt.Errorf("refusing to render SSH script for challenge %q with invalid container id %q: %w", chall.Name, chall.ContainerId, err)
+		}
+		mapOfChall[chall.Name] = chall.ContainerId
+	}
+
+	safeUser := strings.NewReplacer("\r", "", "\n", "").Replace(user.Name)
+	data := ScriptFile{
+		User:       safeUser,
+		Challenges: mapOfChall,
+	}
+
+	var script bytes.Buffer
+	scriptTemplate, err := template.New("script").Parse(tools.SSH_LOGIN_SCRIPT_TEMPLATE)
+	if err != nil {
+		return nil, fmt.Errorf("error while parsing script template :: %s", err)
+	}
+
+	err = scriptTemplate.Execute(&script, data)
+	if err != nil {
+		return nil, fmt.Errorf("error while executing script template :: %s", err)
+	}
+
+	return script.Bytes(), nil
+}
+
 // updates user script
 func updateScript(user *User) error {
 
@@ -614,29 +707,12 @@ func updateScript(user *User) error {
 		return fmt.Errorf("error while getting related challenges : %v", err)
 	}
 
-	mapOfChall := make(map[string]string)
-
-	for _, chall := range challs {
-		mapOfChall[chall.Name] = chall.ContainerId
-	}
-
-	data := ScriptFile{
-		User:       user.Name,
-		Challenges: mapOfChall,
-	}
-
-	var script bytes.Buffer
-	scriptTemplate, err := template.New("script").Parse(tools.SSH_LOGIN_SCRIPT_TEMPLATE)
+	scriptBytes, err := renderSSHLoginScript(user, challs)
 	if err != nil {
-		return fmt.Errorf("error while parsing script template :: %s", err)
+		return err
 	}
 
-	err = scriptTemplate.Execute(&script, data)
-	if err != nil {
-		return fmt.Errorf("error while executing script template :: %s", err)
-	}
-
-	return ioutil.WriteFile(scriptPath, script.Bytes(), 0755)
+	return ioutil.WriteFile(scriptPath, scriptBytes, 0755)
 }
 
 // Create a new entry in the DynamicFlag table

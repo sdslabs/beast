@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"regexp"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -102,5 +103,29 @@ func ValidateSSHPublicKey(sshKey string) error {
 		return errors.New("SSH public key must contain only a single key")
 	}
 
+	return nil
+}
+
+var (
+	challengeNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	containerIDRegex   = regexp.MustCompile(`^[a-fA-F0-9]{12,64}$`)
+)
+
+// ValidateChallengeName enforces a strict safe identifier allowlist for challenge names/slugs.
+func ValidateChallengeName(name string) error {
+	if name == "" {
+		return errors.New("challenge name cannot be empty")
+	}
+	if strings.Contains(name, "..") || !challengeNameRegex.MatchString(name) {
+		return errors.New("challenge name must start with an alphanumeric character and contain only [a-zA-Z0-9._-] (max 64 chars, no '..')")
+	}
+	return nil
+}
+
+// ValidateContainerID checks whether containerID is a valid 12-64 character hexadecimal Docker container ID.
+func ValidateContainerID(containerID string) error {
+	if !containerIDRegex.MatchString(containerID) {
+		return errors.New("container ID must be 12-64 hexadecimal characters")
+	}
 	return nil
 }

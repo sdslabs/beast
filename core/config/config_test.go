@@ -430,3 +430,50 @@ func TestAuthorValidateRequiredFields(t *testing.T) {
 		t.Fatalf("expected multiline ssh_key to fail validation")
 	}
 }
+
+func TestChallengeMetadataValidateRequiredFieldsNameAllowlist(t *testing.T) {
+	validNames := []string{
+		"pwn1",
+		"static-chall",
+		"web_php-mysql_01",
+		"chall.v2",
+		strings.Repeat("a", 64),
+	}
+	for _, name := range validNames {
+		m := ChallengeMetadata{
+			Name: name,
+			Flag: "CTF{ok}",
+			Type: core.STATIC_CHALLENGE_TYPE_NAME,
+		}
+		if err, _ := m.ValidateRequiredFields(); err != nil {
+			t.Fatalf("expected valid challenge name %q to pass, got: %v", name, err)
+		}
+	}
+
+	invalidNames := []string{
+		"",
+		`foo";id;#`,
+		`foo$(id)`,
+		"foo`id`",
+		"foo/bar",
+		"..",
+		"foo..bar",
+		"foo bar",
+		"foo\tbar",
+		"foo\nbar",
+		"-leading-dash",
+		".leading-dot",
+		"_leading-underscore",
+		strings.Repeat("a", 65),
+	}
+	for _, name := range invalidNames {
+		m := ChallengeMetadata{
+			Name: name,
+			Flag: "CTF{ok}",
+			Type: core.STATIC_CHALLENGE_TYPE_NAME,
+		}
+		if err, _ := m.ValidateRequiredFields(); err == nil {
+			t.Fatalf("expected invalid challenge name %q to be rejected", name)
+		}
+	}
+}

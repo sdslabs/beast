@@ -98,9 +98,9 @@ func manageChallengeHandler(c *gin.Context) {
 	action := c.PostForm("action")
 	authorization := c.GetHeader("Authorization")
 
-	if identifier == "" {
+	if err := utils.ValidateChallengeName(identifier); err != nil {
 		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: "Challenge name cannot be empty",
+			Message: err.Error(),
 		})
 		return
 	}
@@ -177,6 +177,14 @@ func manageMultipleChallengeHandlerNameBased(c *gin.Context) {
 			Message: "Challenge names cannot be empty",
 		})
 		return
+	}
+	for _, name := range names {
+		if err := utils.ValidateChallengeName(name); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPPlainResp{
+				Message: fmt.Sprintf("Invalid challenge name %q: %s", name, err.Error()),
+			})
+			return
+		}
 	}
 
 	messages := make(map[string]string)
@@ -315,6 +323,12 @@ func beastStaticContentHandler(c *gin.Context) {
 // @Router /api/manage/commit/ [post]
 func commitChallenge(c *gin.Context) {
 	challenge := c.PostForm("challenge")
+	if err := utils.ValidateChallengeName(challenge); err != nil {
+		c.JSON(http.StatusBadRequest, HTTPPlainResp{
+			Message: err.Error(),
+		})
+		return
+	}
 
 	err := manager.CommitChallengeContainer(challenge)
 
@@ -342,6 +356,12 @@ func commitChallenge(c *gin.Context) {
 // @Router /api/manage/challenge/verify [post]
 func verifyHandler(c *gin.Context) {
 	challengeName := c.PostForm("challenge")
+	if err := utils.ValidateChallengeName(challengeName); err != nil {
+		c.JSON(http.StatusBadRequest, HTTPPlainResp{
+			Message: err.Error(),
+		})
+		return
+	}
 	challengeRemoteDir := coreUtils.GetChallengeDir(challengeName)
 	if challengeRemoteDir == "" {
 		log.Errorf("Challenge does not exist")
@@ -394,6 +414,14 @@ func manageScheduledAction(c *gin.Context) {
 			Message: "Action and a challenge selector like name or tag is required but not provided",
 		})
 		return
+	}
+	if challenge != "" {
+		if err := utils.ValidateChallengeName(challenge); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPPlainResp{
+				Message: err.Error(),
+			})
+			return
+		}
 	}
 
 	at := c.PostForm("at")
@@ -577,6 +605,13 @@ func validateFlagHandler(c *gin.Context) {
 	flag := c.PostForm("flag")
 	challenge_name := c.PostForm("challenge_name")
 	authorization := c.GetHeader("Authorization")
+
+	if err := utils.ValidateChallengeName(challenge_name); err != nil {
+		c.JSON(http.StatusBadRequest, HTTPPlainResp{
+			Message: err.Error(),
+		})
+		return
+	}
 
 	challenges, err := database.QueryChallengeEntries("name", challenge_name)
 	if err != nil {

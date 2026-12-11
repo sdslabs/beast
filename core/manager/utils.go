@@ -58,6 +58,9 @@ func ValidateChallengeConfig(challengeDir string) error {
 	}
 
 	challengeName := filepath.Base(challengeDir)
+	if err := utils.ValidateChallengeName(config.Challenge.Metadata.Name); err != nil {
+		return fmt.Errorf("invalid challenge name %q: %w", config.Challenge.Metadata.Name, err)
+	}
 	if challengeName != config.Challenge.Metadata.Name {
 		return fmt.Errorf("name of the challenge directory(%s) should match the name provided in the config file(%s)", challengeName, config.Challenge.Metadata.Name)
 	}
@@ -151,6 +154,10 @@ var authorCreateMux sync.Mutex
 
 // TODO: Refactor this.
 func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.BeastChallengeConfig, defaultauthorpassword string) error {
+	if err := utils.ValidateChallengeName(config.Challenge.Metadata.Name); err != nil {
+		return fmt.Errorf("invalid challenge name %q: %w", config.Challenge.Metadata.Name, err)
+	}
+
 	cleanTags := utils.CleanStringSlice(config.Challenge.Metadata.Tags)
 	tags := make([]*database.Tag, len(cleanTags))
 	for i, tag := range cleanTags {

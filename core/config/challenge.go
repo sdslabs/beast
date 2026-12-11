@@ -210,7 +210,10 @@ func (config *ChallengeMetadata) GetInstanceExpiration() int64 {
 // In this validation returned boolean value represents if the challenge type is
 // static or not.
 func (config *ChallengeMetadata) ValidateRequiredFields() (error, bool) {
-	if config.Name == "" || (config.Flag == "" && !config.DynamicFlag) {
+	if err := utils.ValidateChallengeName(config.Name); err != nil {
+		return fmt.Errorf("invalid challenge name: %w", err), false
+	}
+	if config.Flag == "" && !config.DynamicFlag {
 		return fmt.Errorf("name and flag required for the challenge"), false
 	}
 

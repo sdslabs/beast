@@ -108,3 +108,68 @@ func TestValidateSSHPublicKey(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateChallengeName(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "simple alphanumeric", input: "pwn1", wantErr: false},
+		{name: "with hyphens and underscores", input: "web_php-mysql_01", wantErr: false},
+		{name: "with single dot", input: "chall.v2", wantErr: false},
+		{name: "single char", input: "a", wantErr: false},
+		{name: "max length 64", input: strings.Repeat("a", 64), wantErr: false},
+		{name: "empty", input: "", wantErr: true},
+		{name: "too long 65", input: strings.Repeat("a", 65), wantErr: true},
+		{name: "leading hyphen", input: "-bad", wantErr: true},
+		{name: "leading dot", input: ".bad", wantErr: true},
+		{name: "leading underscore", input: "_bad", wantErr: true},
+		{name: "dot dot traversal", input: "a..b", wantErr: true},
+		{name: "double dot", input: "..", wantErr: true},
+		{name: "slash", input: "a/b", wantErr: true},
+		{name: "backslash", input: `a\b`, wantErr: true},
+		{name: "double quote and semicolon injection", input: `foo";id;#`, wantErr: true},
+		{name: "command substitution dollar parens", input: `foo$(id)`, wantErr: true},
+		{name: "backticks", input: "foo`id`", wantErr: true},
+		{name: "space", input: "foo bar", wantErr: true},
+		{name: "newline", input: "foo\nbar", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateChallengeName(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateChallengeName(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateContainerID(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "short 12 hex", input: "0123456789ab", wantErr: false},
+		{name: "full 64 hex", input: strings.Repeat("a1b2c3d4", 8), wantErr: false},
+		{name: "uppercase hex", input: "ABCDEF012345", wantErr: false},
+		{name: "empty", input: "", wantErr: true},
+		{name: "too short 11 hex", input: "0123456789a", wantErr: true},
+		{name: "too long 65 hex", input: strings.Repeat("a", 65), wantErr: true},
+		{name: "non-hex character", input: "0123456789ag", wantErr: true},
+		{name: "shell injection", input: "0123456789ab;id", wantErr: true},
+		{name: "whitespace", input: "0123456789ab ", wantErr: true},
+		{name: "temp placeholder rejected", input: "CONTAINER_NA_test", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateContainerID(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateContainerID(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+		})
+	}
+}

@@ -561,9 +561,9 @@ func challengesMetadataHandler(c *gin.Context) {
 // @Router /api/manage/logs [get]
 func challengeLogsHandler(c *gin.Context) {
 	chall := c.Query("challenge")
-	if chall == "" {
+	if err := fileUtils.ValidateChallengeName(chall); err != nil {
 		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: fmt.Sprint("challenge name cannot be empty"),
+			Message: err.Error(),
 		})
 		return
 	}
@@ -1036,7 +1036,7 @@ func tagHandler(c *gin.Context) {
 func serveAssets(c *gin.Context) {
 	challenge := strings.TrimSpace(c.Query("challenge"))
 	rawAsset := strings.TrimSpace(c.Query("asset"))
-	if challenge == "" || !filepath.IsLocal(challenge) || strings.ContainsAny(challenge, `/\`) || challenge == "." || rawAsset == "" {
+	if err := fileUtils.ValidateChallengeName(challenge); err != nil || rawAsset == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "challenge and asset parameters are required"})
 		return
 	}

@@ -802,3 +802,53 @@ func TestUserEmailRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestManageHandlersRejectInvalidChallengeNames(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/manage/challenge/", manageChallengeHandler)
+	router.POST("/api/manage/challenge/multiple/", manageMultipleChallengeHandlerNameBased)
+	router.POST("/api/manage/commit/", commitChallenge)
+	router.POST("/api/manage/challenge/verify", verifyHandler)
+	router.POST("/api/manage/schedule/:action", manageScheduledAction)
+	router.POST("/api/manage/challenge/validateflag", validateFlagHandler)
+	router.GET("/api/manage/logs", challengeLogsHandler)
+	router.GET("/api/info/download", serveAssets)
+
+	badName := `foo";id;#`
+
+	postCases := []struct {
+		path string
+		form url.Values
+	}{
+		{"/api/manage/challenge/", url.Values{"name": {badName}, "action": {"deploy"}}},
+		{"/api/manage/challenge/multiple/", url.Values{"names": {"valid-chall," + badName}, "action": {"deploy"}}},
+		{"/api/manage/commit/", url.Values{"challenge": {badName}}},
+		{"/api/manage/challenge/verify", url.Values{"challenge": {badName}}},
+		{"/api/manage/schedule/deploy", url.Values{"challenge": {badName}, "after": {"10s"}}},
+		{"/api/manage/challenge/validateflag", url.Values{"challenge_name": {badName}, "flag": {"CTF{ok}"}}},
+	}
+
+	for _, tc := range postCases {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s with invalid challenge name returned %d, expected 400: %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	getCases := []string{
+		"/api/manage/logs?challenge=" + url.QueryEscape(badName),
+		"/api/info/download?challenge=" + url.QueryEscape(badName) + "&asset=file.txt",
+	}
+	for _, target := range getCases {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s returned %d, expected 400: %s", target, w.Code, w.Body.String())
+		}
+	}
+}
