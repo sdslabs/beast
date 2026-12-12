@@ -16,6 +16,8 @@ RUN cp scripts/docker-enter /usr/bin/docker-enter && \
     chmod u+s /usr/bin/docker_enter && \
     gcc -o /usr/bin/importenv scripts/importenv.c
 
+RUN go install github.com/swaggo/swag/cmd/swag@v1.16.4
+
 RUN make build
 
 FROM ubuntu:22.04
