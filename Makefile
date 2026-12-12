@@ -1,5 +1,6 @@
 GO := go
-AIR := ${GOPATH}/bin/air	
+GO_BIN = $(or $(shell $(GO) env GOBIN),$(firstword $(subst :, ,$(shell $(GO) env GOPATH)))/bin)
+AIR ?= $(GO_BIN)/air
 
 pkgs  = $(shell $(GO) list ./... | grep -v vendor)
 
@@ -11,7 +12,8 @@ help:
 	@echo "* requirements: Build beast extra artifacts requirements."
 	@echo "* check_format: Check for formatting errors using gofmt"
 	@echo "* format: format the go files using go_fmt in the project directory."
-	@echo "* test: Run tests for beast"
+	@echo "* test: Run the Go test suite"
+	@echo "* test-examples: Validate all bundled challenge configurations"
 	@echo "* tools: Set up required tools for beast which includes - docker-enter, importenv"
 	@echo ""
 
@@ -22,7 +24,7 @@ build: tools
 # Run development environment
 dev: 
 	@echo "Starting development server for beast..."
-	@$(AIR)
+	@"$(AIR)"
 
 cmdref: build
 	@${GOPATH}/bin/beast cmdref
@@ -32,10 +34,11 @@ check_format:
 	@echo "[*] Checking for formatting errors using gofmt"
 	@./scripts/build/check_gofmt.sh
 
-# Add more tests later on for this
 test: check_format
-	@echo "[*] Running tests for example challenges"
-	@./scripts/test/test_examples.sh
+	@$(GO) test ./...
+
+test-examples:
+	@BEAST="$(GO_BIN)/beast" ./scripts/test/test_examples.sh
 
 # Format code using gofmt
 format:
@@ -80,23 +83,17 @@ installenv:
 	@echo 'Setting up environment for beast.'
 	@./scripts/installenv.sh
 
-.PHONY: build format test check_format tools docs installenv
+.PHONY: build format test test-examples check_format tools docs installenv
 
 # ── Docker Compose Targets ────────────────────────────────────────────────────
 # Usage: make up NAME=myctf
 #
-# NAME (required, no spaces) — used to create a .<NAME> folder on the host which
-# is mounted as /root/.beast inside the beast container. This keeps each
-# deployment isolated and named.
-#
-# Prerequisites:
-#   - config.toml must exist alongside this Makefile.
-#   - In config.toml set psql_config.host = "postgres" (the compose service name).
+# NAME selects the Compose project for the PostgreSQL and Redis services.
 #
 # Targets:
-#   make up   NAME=<name>  — set up .<name>/, copy config, start services
+#   make up   NAME=<name>  — start PostgreSQL and Redis
 #   make down NAME=<name>  — stop and remove services
-#   make logs NAME=<name>  — tail beast service logs
+#   make logs NAME=<name>  — tail PostgreSQL and Redis logs
 
 check-name:
 	@if [ -z "$(NAME)" ]; then \
@@ -130,17 +127,16 @@ setup-beast-dir: check-name check-config
 	@mkdir -p $(BEAST_DIR)/cache
 	@mkdir -p $(BEAST_DIR)/logs
 	@cp config.toml $(BEAST_DIR)/config.toml
-	@echo "[*] $(BEAST_DIR) ready (mounted as /root/.beast in container)"
+	@echo "[*] Beast configuration prepared in $(BEAST_DIR)"
 
-up: setup-beast-dir
-	@echo "[*] Starting beast services (project: $(NAME))..."
-	@BEAST_DIR=$(BEAST_DIR) docker compose --project-name $(NAME) up -d --build
-	@echo "[*] Beast API running at http://localhost:5005"
+up: check-name
+	@echo "[*] Starting PostgreSQL and Redis (project: $(NAME))..."
+	@docker compose --project-name "$(NAME)" up -d postgres redis
 
 down: check-name
-	@docker compose --project-name $(NAME) down
+	@docker compose --project-name "$(NAME)" down
 
 logs: check-name
-	@docker compose --project-name $(NAME) logs -f beast
+	@docker compose --project-name "$(NAME)" logs -f postgres redis
 
 .PHONY: check-name check-config setup-beast-dir up down logs
