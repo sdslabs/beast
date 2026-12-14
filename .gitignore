@@ -1,4 +1,6 @@
 *agent
+.beast-local/
+.codex/
 beast.log
 venv/
 site/
@@ -8,3 +10,10 @@ ubuntu-bionic-18.04-cloudimg-console.log
 target/
 .vscode/
 vendor/
+
+# Generated documentation (rebuilt with `make swagger` / `make cmdref`)
+/api/docs/swagger.json
+/api/docs/swagger.yaml
+/api/docs/docs.go
+/api/docs/swagger/
+/docs/cmdref/

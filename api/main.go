@@ -4,11 +4,12 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sdslabs/beastv4/core/cache"
 	log "github.com/sirupsen/logrus"
 	ginSwagger "github.com/swaggo/gin-swagger"
 	swaggerFiles "github.com/swaggo/gin-swagger/swaggerFiles"
 
-	_ "github.com/sdslabs/beastv4/api/docs"
+	"github.com/sdslabs/beastv4/api/docs"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
@@ -67,6 +68,9 @@ func RunBeastApiServer(port, defaultauthorpassword string, autoDeploy, healthPro
 	auth.Init(core.ITERATIONS, core.HASH_LENGTH, core.TIMEPERIOD, core.ISSUER, config.Cfg.JWTSecret, []string{core.USER_ROLES["author"]}, []string{core.USER_ROLES["admin"]}, []string{core.USER_ROLES["contestant"]})
 	remoteManager.Init()
 	database.Init()
+	cache.Init()
+	startDynamicScoreWorker()
+	go manager.InstanceCleanupProber()
 
 	// Initialise and start the Hub
 	// Must be started before the Notification Router, since SSE handler has access to SSE Hub
@@ -81,7 +85,11 @@ func RunBeastApiServer(port, defaultauthorpassword string, autoDeploy, healthPro
 	router.Use(gin.Logger())
 	router.Use(gin.Recovery())
 
-	router.GET("/api/docs/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	if len(docs.SwaggerJSON()) > 0 {
+		router.GET("/api/docs/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	} else {
+		log.Warn("Swagger specification not generated; run `make swagger` to enable /api/docs")
+	}
 	router.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, HTTPPlainResp{
 			Message: WELCOME_TEXT,

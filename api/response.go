@@ -106,16 +106,18 @@ type HintResponse struct {
 }
 
 type ChallengeMetadata struct {
-	ChallId        uint      `json:"id" example:"0"`
-	Name           string    `json:"name" example:"Web Challenge"`
-	Tags           []string  `json:"tags" example:"['pwn','misc']"`
-	Points         uint      `json:"points" example:"50"`
-	Difficulty     string    `json:"difficulty" example:"easy"` // e.g., "easy", "medium", "hard"
-	SolvesNumber   uint16    `json:"solvesNumber" example:"100"`
-	SolveStatus    bool      `json:"solveStatus" example:"True"` // e.g., True: "solved", False: "unsolved"
-	CreatedAt      time.Time `json:"createdAt"`
-	DeployedStatus string    `json:"deployedStatus" example:"deployed"`
-	PreRequisite   []string  `json:"preRequisite" example:"['chall1', chall2]"`
+	ChallId            uint      `json:"id" example:"0"`
+	Name               string    `json:"name" example:"Web Challenge"`
+	Tags               []string  `json:"tags" example:"['pwn','misc']"`
+	Points             uint      `json:"points" example:"50"`
+	Difficulty         string    `json:"difficulty" example:"easy"`
+	SolvesNumber       uint16    `json:"solvesNumber" example:"100"`
+	SolveStatus        bool      `json:"solveStatus" example:"True"`
+	CreatedAt          time.Time `json:"createdAt"`
+	DeployedStatus     string    `json:"deployedStatus" example:"deployed"`
+	PreRequisite       []string  `json:"preRequisite" example:"['chall1', chall2]"`
+	Instanced          bool      `json:"instanced" example:"false"`
+	InstanceExpiration int64     `json:"instanceExpiration" example:"300"`
 }
 
 type Challenge struct {
@@ -146,7 +148,7 @@ type ChallengePreviewResp struct {
 	AdditionalLinks []string `json:"additionalLinks" example:"['http://link1.abc:8080','http://link2.abc:8081']"`
 	MaxAttemptLimit int      `json:"maxAttemptLimit" example:"5"`
 	PreReqs         []string `json:"preRequisite" example:"['web-php','simple']"`
-	Ports           []uint32 `json:"ports" example:"[3001, 3002]"`
+	Ports           []uint32 `json:"ports" example:"3001,3002"`
 	Desc            string   `json:"description" example:"A simple web challenge"`
 	Points          uint     `json:"points" example:"50"`
 	DeployedLink    string   `json:"deployedLink" example:"beast.sdslabs.co"`
