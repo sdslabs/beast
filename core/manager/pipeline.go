@@ -166,7 +166,7 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			if err != nil {
 				return fmt.Errorf("error while checking if the challenge is staged on the remote server")
 			}
-			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, config.Challenge.Env.DockerCtx, server, cr.BuildLimits{
+			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, challengeName, remoteStagedPath, config.Challenge.Env.DockerCtx, server, cr.BuildLimits{
 				CPUShares: config.Resources.CPUShares,
 				CPUs:      config.Resources.CPUsLimit,
 				Memory:    config.Resources.Memory,
