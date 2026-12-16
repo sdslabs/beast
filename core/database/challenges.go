@@ -52,6 +52,7 @@ type Challenge struct {
 	Format             string `gorm:"not null"`
 	ContainerId        string `gorm:"size:64;uniqueIndex:idx_challenges_active_container_id,where:container_id <> '' AND deleted_at IS NULL"`
 	ImageId            string `gorm:"size:64;uniqueIndex:idx_challenges_active_image_id,where:image_id <> '' AND deleted_at IS NULL"`
+	CheckerImageId     string `gorm:"size:64;not null;default:''"`
 	Status             string `gorm:"not null;default:'Undeployed'"`
 	DeploymentType     string `gorm:"not null;default:'standard_docker'"`
 	AuthorID           uint   `gorm:"not null"`
