@@ -2,11 +2,18 @@ package manager
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/sdslabs/beastv4/core"
 	cfg "github.com/sdslabs/beastv4/core/config"
+	"github.com/sdslabs/beastv4/core/database"
+	coreUtils "github.com/sdslabs/beastv4/core/utils"
+	"github.com/sdslabs/beastv4/pkg/cr"
+	"github.com/sdslabs/beastv4/pkg/remoteManager"
 	"github.com/sdslabs/beastv4/utils"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const checkerArchive = core.SAD_CHECKER_DIR + ".tar.gz"
@@ -45,4 +52,83 @@ func rejectCheckerAsset(contextDir, source, name string) error {
 		return fmt.Errorf("asset %q is part of the checker and cannot be published", name)
 	}
 	return nil
+}
+
+// replaceCheckerImage removes the previous checker image and, if the challenge
+// still has a checker, builds and records the new one.
+func replaceCheckerImage(challenge *database.Challenge, config *cfg.BeastChallengeConfig, stagingDir string, limits cr.BuildLimits, noCache bool) error {
+	hadChecker := challenge.CheckerImageId != ""
+	if err := coreUtils.CleanupCheckerImage(challenge); err != nil {
+		return fmt.Errorf("remove previous checker image: %w", err)
+	}
+	local := cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed)
+	server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
+	remoteStage := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name)
+
+	if config.Challenge.Checker == nil {
+		if hadChecker && !local && challenge.Name != core.SAD_CHECKER_DIR {
+			// Staging syncs files to the worker but never deletes them there.
+			if _, err := remoteManager.RunArgsOnServer(server, "rm", "-rf", "--",
+				filepath.Join(remoteStage, checkerArchive), filepath.Join(remoteStage, core.SAD_CHECKER_DIR)); err != nil {
+				return fmt.Errorf("remove previous checker files: %w", err)
+			}
+		}
+		return nil
+	}
+
+	tag := utils.EncodeID(challenge.Name) + "-checker"
+	var imageID string
+	var output []byte
+	var err error
+	if local {
+		archive := filepath.Join(stagingDir, checkerArchive)
+		if err := utils.ValidateFileExists(archive); err != nil {
+			return fmt.Errorf("checker is not staged: %w", err)
+		}
+		buffer, id, buildErr := cr.BuildImageFromTarContext(challenge.Name, tag, archive, core.DEFAULT_DOCKER_FILE, noCache, limits)
+		if buffer != nil {
+			output = buffer.Bytes()
+		}
+		imageID, err = id, buildErr
+	} else {
+		archive := filepath.Join(remoteStage, checkerArchive)
+		if err := remoteManager.ValidateFileRemoteExists(server, archive); err != nil {
+			return fmt.Errorf("checker is not staged on %s: %w", challenge.ServerDeployed, err)
+		}
+		output, imageID, err = remoteManager.BuildImageFromTarContextRemote(challenge.Name, tag, core.SAD_CHECKER_DIR, archive, core.DEFAULT_DOCKER_FILE, server, limits)
+	}
+	if output != nil {
+		if logErr := writeBuildLog(stagingDir, challenge.Name+"-checker", output); logErr != nil {
+			log.Warnf("Could not save checker build log for %s: %v", challenge.Name, logErr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("build checker image: %w", err)
+	}
+	if imageID == "" {
+		return fmt.Errorf("checker build for %s returned no image ID", challenge.Name)
+	}
+	if err := database.UpdateChallenge(challenge, map[string]any{"CheckerImageId": imageID}); err != nil {
+		return fmt.Errorf("save checker image ID: %w", err)
+	}
+	return nil
+}
+
+// checkerImageReady reports whether an already built challenge can be deployed
+// without another commit. Challenges without a staged checker always can.
+func checkerImageReady(challenge *database.Challenge) (bool, error) {
+	config, err := cfg.LoadChallengeConfig(filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name, core.CHALLENGE_CONFIG_FILE_NAME))
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if config.Challenge.Checker == nil {
+		return true, nil
+	}
+	if challenge.CheckerImageId == "" {
+		return false, nil
+	}
+	return coreUtils.CheckerImageExists(challenge)
 }
