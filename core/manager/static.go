@@ -262,6 +262,11 @@ func stageAssets(src, stage string, challenge cfg.Challenge) error {
 		if err != nil {
 			return err
 		}
+		if challenge.Checker != nil {
+			if err := rejectCheckerAsset(src, source, name); err != nil {
+				return err
+			}
+		}
 		target := filepath.Join(dst, name)
 		if err := makePublicDir(dst, filepath.Dir(name)); err != nil {
 			return err

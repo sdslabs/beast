@@ -63,9 +63,15 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 		if dir := config.Challenge.Env.StaticContentDir; dir != "" {
 			skip = append(skip, filepath.Join(contextDir, dir))
 		}
+		if config.Challenge.Checker != nil {
+			skip = append(skip, filepath.Join(contextDir, core.SAD_CHECKER_DIR))
+		}
 		if err := utils.Tar(contextDir, stagingDir, skip); err != nil {
 			return err
 		}
+	}
+	if err := stageChecker(contextDir, stagingDir, config.Challenge); err != nil {
+		return err
 	}
 
 	log.Debugf("Copying challenge config to staging directory")
