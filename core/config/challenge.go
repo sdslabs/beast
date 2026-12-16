@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/sdslabs/beastv4/core"
@@ -88,7 +89,11 @@ func (config *BeastChallengeConfig) ValidateRequiredFields(challdir string) erro
 		if err != nil {
 			return err
 		}
-		if err := utils.ValidateComposeResources(composePath, config.Resources.Memory, config.Resources.PidsLimit, config.Resources.CPUsLimit); err != nil {
+		validateResources := utils.ValidateComposeResources
+		if config.Challenge.Checker != nil {
+			validateResources = utils.ValidateCheckerComposeResources
+		}
+		if err := validateResources(composePath, config.Resources.Memory, config.Resources.PidsLimit, config.Resources.CPUsLimit); err != nil {
 			return fmt.Errorf("validate Compose resources: %w", err)
 		}
 	}
@@ -113,6 +118,94 @@ func (config *BeastChallengeConfig) ValidateRequiredFields(challdir string) erro
 type Challenge struct {
 	Metadata ChallengeMetadata `toml:"metadata"`
 	Env      ChallengeEnv      `toml:"env"`
+	Checker  *ChallengeChecker `toml:"checker"`
+}
+
+const (
+	defaultCheckerTimeout = 30
+	maxCheckerTimeout     = 120
+)
+
+// ChallengeChecker enables SSH access and a checker image for an instanced challenge.
+type ChallengeChecker struct {
+	Timeout  int  `toml:"timeout"`
+	SharePID bool `toml:"share_pid"` // Lets the checker see the instance's processes.
+}
+
+func (config *ChallengeChecker) TimeoutSeconds() int {
+	if config.Timeout == 0 {
+		return defaultCheckerTimeout
+	}
+	return config.Timeout
+}
+
+// prepareChecker applies what a checker changes about the environment. It runs
+// both when validating a challenge and when restoring one for a spawn, so the
+// two always agree.
+func (config *Challenge) prepareChecker() {
+	config.Env.checker = config.Checker != nil
+	if config.Checker != nil && config.Env.DockerCompose == "" && config.Env.DefaultPort == 0 {
+		config.Env.DefaultPort = core.SSH_PORT
+	}
+}
+
+func (config *Challenge) validateChecker(challdir string) error {
+	if config.Checker == nil {
+		return nil
+	}
+	if !config.Metadata.Instanced {
+		return errors.New("challenge.checker requires instanced = true")
+	}
+	// The checker is staged and extracted next to a directory named after the challenge.
+	if config.Metadata.Name == core.SAD_CHECKER_DIR {
+		return fmt.Errorf("a challenge with a checker cannot be named %q", core.SAD_CHECKER_DIR)
+	}
+	if config.Checker.Timeout < 0 || config.Checker.Timeout > maxCheckerTimeout {
+		return fmt.Errorf("challenge.checker.timeout must be between 1 and %d seconds", maxCheckerTimeout)
+	}
+	if config.Env.TrafficType() != cr.TCPTraffic {
+		return errors.New("challenge.checker requires tcp traffic for SSH")
+	}
+	if config.Env.DockerCompose == "" {
+		if !slices.Contains(config.Env.Ports, core.SSH_PORT) {
+			return fmt.Errorf("challenge.checker requires port %d in challenge.env.ports", core.SSH_PORT)
+		}
+		if config.Env.DefaultPort != core.SSH_PORT {
+			return fmt.Errorf("challenge.checker requires default_port = %d", core.SSH_PORT)
+		}
+	}
+	if err := validateChallengeDir(challdir, core.SAD_CHECKER_DIR, "checker directory"); err != nil {
+		return err
+	}
+	for _, name := range []string{core.DEFAULT_DOCKER_FILE, core.SAD_CHECK_SCRIPT} {
+		if err := validateChallengeFile(challdir, filepath.Join(core.SAD_CHECKER_DIR, name), "checker file"); err != nil {
+			return err
+		}
+	}
+	return config.validateCheckerNotPublished(challdir)
+}
+
+// validateCheckerNotPublished stops a challenge from handing its checker to
+// players as a downloadable asset.
+func (config *Challenge) validateCheckerNotPublished(challdir string) error {
+	checkerDir, err := utils.ResolvePathWithin(challdir, core.SAD_CHECKER_DIR)
+	if err != nil {
+		return err
+	}
+	staticDir := config.Env.StaticContentDir
+	if staticDir == "" {
+		staticDir = "."
+	}
+	for _, asset := range config.Metadata.Assets {
+		path, err := utils.ResolvePathWithin(challdir, filepath.Join(staticDir, asset))
+		if err != nil {
+			return fmt.Errorf("invalid challenge asset %q: %w", asset, err)
+		}
+		if strings.HasPrefix(path, checkerDir+string(filepath.Separator)) {
+			return fmt.Errorf("asset %q would publish the checker", asset)
+		}
+	}
+	return nil
 }
 
 func (config *Challenge) ValidateRequiredFields(challdir string) error {
@@ -121,6 +214,9 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 		log.Debugf("Error while validating `ChallengeMetadata`'s required fields : %s", err.Error())
 		return err
 	} else if staticChall {
+		if config.Checker != nil {
+			return errors.New("static challenges cannot have a checker")
+		}
 		if config.Metadata.Instanced {
 			return errors.New("static challenges cannot be instanced")
 		}
@@ -132,12 +228,16 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 		return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
 	}
 
+	config.prepareChecker()
 	err = config.Env.ValidateRequiredFields(config.Metadata.Type, challdir)
 	if err != nil {
 		log.Debugf("Error while validating `ChallengeEnv`'s required fields : %s", err.Error())
 		return err
 	}
-	return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
+	if err := config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir); err != nil {
+		return err
+	}
+	return config.validateChecker(challdir)
 }
 
 // This contains challenge meta data
@@ -280,6 +380,10 @@ type ChallengeEnv struct {
 	DockerCompose    string           `toml:"docker_compose"`
 	EnvironmentVars  []EnvironmentVar `toml:"var"`
 	Traffic          string           `toml:"traffic"`
+
+	// checker selects the Compose rules for checker challenges. It is derived
+	// from [challenge.checker]; left unset, the stricter ordinary rules apply.
+	checker bool
 }
 
 func (config *ChallengeEnv) TrafficType() cr.TrafficType {
@@ -295,6 +399,7 @@ func (config *BeastChallengeConfig) RestoreRuntime(dir string) error {
 	if err := config.Resources.ValidateRequiredFields(); err != nil {
 		return err
 	}
+	config.Challenge.prepareChecker()
 	env := &config.Challenge.Env
 	if env.DockerCompose != "" {
 		return env.loadStagedComposePorts(dir)
@@ -400,7 +505,11 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 		if err != nil {
 			return err
 		}
-		portVariables, err := utils.ExtractPortsFromCompose(composePath)
+		extractPorts := utils.ExtractPortsFromCompose
+		if config.checker {
+			extractPorts = utils.ExtractPortsFromCheckerCompose
+		}
+		portVariables, err := extractPorts(composePath)
 		if err != nil {
 			return fmt.Errorf("extract compose ports: %w", err)
 		}
