@@ -2,6 +2,10 @@ GO := go
 GO_BIN = $(or $(shell $(GO) env GOBIN),$(firstword $(subst :, ,$(shell $(GO) env GOPATH)))/bin)
 AIR ?= $(GO_BIN)/air
 
+# Pin the Swagger generator so the generated spec is reproducible.
+SWAG_VERSION ?= v1.16.4
+SWAG ?= $(GO) run github.com/swaggo/swag/cmd/swag@$(SWAG_VERSION)	
+
 pkgs  = $(shell $(GO) list ./... | grep -v vendor)
 
 help:
@@ -12,13 +16,15 @@ help:
 	@echo "* requirements: Build beast extra artifacts requirements."
 	@echo "* check_format: Check for formatting errors using gofmt"
 	@echo "* format: format the go files using go_fmt in the project directory."
+	@echo "* swagger: Generate the API specification used by the server"
+	@echo "* cmdref: Generate the CLI reference"
 	@echo "* test: Run the Go test suite"
 	@echo "* test-examples: Validate all bundled challenge configurations"
 	@echo "* tools: Set up required tools for beast which includes - docker-enter, importenv"
 	@echo ""
 
 # Build beast
-build: tools
+build: tools swagger
 	@./scripts/build/build.sh
 
 # Run development environment
@@ -26,8 +32,14 @@ dev:
 	@echo "Starting development server for beast..."
 	@"$(AIR)"
 
-cmdref: build
-	@${GOPATH}/bin/beast cmdref
+# Generate the API specification (not committed; embedded at build time).
+swagger:
+	@rm -f api/docs/swagger.json api/docs/swagger.yaml api/docs/docs.go
+	@rm -rf api/docs/swagger
+	@$(SWAG) init --dir api,core/database --generalInfo main.go --output api/docs --outputTypes json --parseInternal
+
+cmdref:
+	@$(GO) run ./cmd/beast cmdref
 
 # Check go formatting
 check_format:
@@ -73,17 +85,17 @@ requirements:
 	@echo ">>> Building beast extras..."
 	@./scripts/build/extras.sh
 
-docs:
+docs: swagger cmdref
 	@rm -rf site/
 	@echo ">>> Building Documentation"
 	@mkdocs build
-	@python scripts/tools/swagger-docs.py
+	@python3 scripts/tools/swagger-docs.py
 
 installenv:
 	@echo 'Setting up environment for beast.'
 	@./scripts/installenv.sh
 
-.PHONY: build format test test-examples check_format tools docs installenv
+.PHONY: build format test test-examples check_format tools docs installenv swagger
 
 # ── Docker Compose Targets ────────────────────────────────────────────────────
 # Usage: make up NAME=myctf
