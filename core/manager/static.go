@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/sdslabs/beastv4/core"
 	cfg "github.com/sdslabs/beastv4/core/config"
@@ -25,12 +26,9 @@ import (
 // BEAST_CHALLENGES_STATIC_PORT, this port should be free and will be the port on which
 // nginx container for static files will be running.
 //
-// Each challenges have its own static file folder inside the challenges directory.
-// The whole staging area of beast configuration is mounted on the docker container
-// to serve the static files to the user. The location of the static content for each
-// challenge for staging area is $BEAST_ROOT/staging/$CHALLENGE/static
-// This directory is automatically populated with the desired challenge static files
-// when the challenge is commanded to be staged.
+// Each challenge stages its declared assets under its static_dir (or the challenge staging
+// root when static_dir is empty). The whole staging area of beast configuration is mounted on
+// the docker container to serve the static files to the user at $BEAST_ROOT/staging/$CHALLENGE/.
 func DeployStaticContentContainer() error {
 	err := coreutils.CleanupContainerByFilter("name", core.BEAST_STATIC_CONTAINER_NAME)
 	if err != nil {
@@ -50,14 +48,14 @@ func DeployStaticContentContainer() error {
 
 	// Remove the prefix sha256:
 	imageId := images[0].ID[7:]
-	stagingDirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR)
+	stagingDirPath := filepath.Join(core.BEAST_MOUNT_DIR, core.BEAST_STAGING_DIR)
 	err = utils.CreateIfNotExistDir(stagingDirPath)
 	if err != nil {
 		log.Errorf("Error in validating staging mount point : %s", err)
 		return errors.New("INVALID_STAGING_AREA")
 	}
 
-	beastStaticAuthFile := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STATIC_AUTH_FILE)
+	beastStaticAuthFile := filepath.Join(core.BEAST_MOUNT_DIR, core.BEAST_STATIC_AUTH_FILE)
 	err = utils.ValidateFileExists(beastStaticAuthFile)
 	if err != nil {
 		p := fmt.Errorf("BEAST STATIC: Authentication file does not exist for beast static container, cannot proceed deployment")
@@ -107,35 +105,90 @@ func UndeployStaticContentContainer() {
 }
 
 // Deploy a static challenge
-func DeployStaticChallenge(challConf *cfg.BeastChallengeConfig, challenge *database.Challenge, challengeDir string) {
+func DeployStaticChallenge(challConf *cfg.BeastChallengeConfig, challenge *database.Challenge, challengeDir string) error {
 	log.Infof("Starting static challenge deploy pipeline")
 	challengeStagingRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challConf.Challenge.Metadata.Name)
-	// challengeStagingDir := filepath.Join(challengeStagingRoot, core.BEAST_STATIC_FOLDER)
+
+	rawStaticDir := strings.TrimSpace(challConf.Challenge.Env.StaticContentDir)
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if rawStaticDir != "" && cleanStaticDir != "." && (filepath.IsAbs(cleanStaticDir) || !filepath.IsLocal(cleanStaticDir)) {
+		return fmt.Errorf("invalid static_dir %q", challConf.Challenge.Env.StaticContentDir)
+	}
+
+	stagedAssetsDir := challengeStagingRoot
+	if rawStaticDir != "" && cleanStaticDir != "." {
+		stagedAssetsDir = filepath.Join(challengeStagingRoot, cleanStaticDir)
+	}
+
+	challAbs, err := filepath.Abs(challengeDir)
+	if err != nil {
+		log.Errorf("Error resolving challenge directory %s : %s", challengeDir, err)
+		return err
+	}
+	stagingAbs, err := filepath.Abs(challengeStagingRoot)
+	if err != nil {
+		log.Errorf("Error resolving staging directory %s : %s", challengeStagingRoot, err)
+		return err
+	}
+
+	if challAbs == stagingAbs {
+		if err := utils.ValidateDirExists(stagedAssetsDir); err != nil {
+			log.Errorf("Staged static assets directory missing for %s: %s", challConf.Challenge.Metadata.Name, err)
+			return fmt.Errorf("staged static assets not found for %s: %w", challConf.Challenge.Metadata.Name, err)
+		}
+		for _, asset := range utils.CleanStringSlice(challConf.Challenge.Metadata.Assets) {
+			assetPath, err := utils.ResolvePathWithin(stagedAssetsDir, filepath.Clean(filepath.FromSlash(asset)))
+			if err != nil {
+				return fmt.Errorf("staged asset %q invalid for %s: %w", asset, challConf.Challenge.Metadata.Name, err)
+			}
+			if err := utils.ValidateFileExists(assetPath); err != nil {
+				return fmt.Errorf("staged asset %q missing for %s: %w", asset, challConf.Challenge.Metadata.Name, err)
+			}
+		}
+		if err := database.UpdateChallenge(challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]}); err != nil {
+			return fmt.Errorf("error while updating static challenge status: %w", err)
+		}
+		log.Infof("Challenge %s has been deployed as a static challenge from staging", challConf.Challenge.Metadata.Name)
+		return nil
+	}
+
+	assetsSrcDir := challengeDir
+	if rawStaticDir != "" && cleanStaticDir != "." {
+		assetsSrcDir, err = utils.ResolvePathWithin(challengeDir, cleanStaticDir)
+		if err != nil {
+			return fmt.Errorf("resolve static assets directory: %w", err)
+		}
+		if err := utils.ValidateDirExists(assetsSrcDir); err != nil {
+			return err
+		}
+	}
 
 	// Check if the challenge is already in staged state
 	// Remove the already staged challenge and then copy the new files.
-	err := utils.ValidateDirExists(challengeStagingRoot)
+	err = utils.ValidateDirExists(challengeStagingRoot)
 	if err == nil {
 		err = utils.RemoveDirRecursively(challengeStagingRoot)
 		if err != nil {
 			log.Errorf("Error while cleaning already staged static challenge %s : %s", challConf.Challenge.Metadata.Name, err)
-			return
+			return err
 		}
 	}
 
-	err = utils.CopyDirectory(challengeDir, challengeStagingRoot)
-	if err != nil {
-		log.Errorf("Error while copying to the staging directory: %s", err)
-	} else {
-		log.Infof("Challenge %s has been deployed as a static challenge", challConf.Challenge.Metadata.Name)
-
-		database.UpdateChallenge(challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
-
-		// configFile := filepath.Join(challengeStaticDir, core.CHALLENGE_CONFIG_FILE_NAME)
-		// err = os.Rename(configFile, filepath.Join(challengeStagingRoot, core.CHALLENGE_CONFIG_FILE_NAME))
-		// if err != nil {
-		// 	log.Errorf("Error while removing challenge config file: %s", err)
-		// }
-
+	if err = stageDeclaredAssets(challConf.Challenge.Metadata.Assets, assetsSrcDir, stagedAssetsDir); err != nil {
+		log.Errorf("Error while staging static assets: %s", err)
+		return err
 	}
+
+	configSrc := filepath.Join(challengeDir, core.CHALLENGE_CONFIG_FILE_NAME)
+	if err := utils.ValidateFileExists(configSrc); err == nil {
+		if err := utils.CopyFile(configSrc, filepath.Join(challengeStagingRoot, core.CHALLENGE_CONFIG_FILE_NAME)); err != nil {
+			return fmt.Errorf("copy challenge config to staging: %w", err)
+		}
+	}
+
+	if err := database.UpdateChallenge(challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]}); err != nil {
+		return fmt.Errorf("error while updating static challenge status: %w", err)
+	}
+	log.Infof("Challenge %s has been deployed as a static challenge", challConf.Challenge.Metadata.Name)
+	return nil
 }

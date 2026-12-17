@@ -22,11 +22,6 @@ type HTTPAuthorizeResp struct {
 	Message string `json:"message" example:"Response message"`
 }
 
-type AvailableImagesResp struct {
-	Message string   `json:"message" example:"Available Base images."`
-	Images  []string `json:"images" example:"['ubuntu16.04', 'ubuntu18.04']"`
-}
-
 type PortsInUseResp struct {
 	MinPortValue uint32   `json:"port_min_value" example:"10000"`
 	MaxPortValue uint32   `json:"port_max_value" example:"20000"`
@@ -131,6 +126,7 @@ type Challenge struct {
 	PreviousTries   int        `json:"previousTries" example:"3"`
 	MaxAttemptLimit int        `json:"maxAttemptLimit" example:"5"`
 	DeployedLink    string     `json:"deployedLink" example:"beast.sdslabs.co or ip:port"`
+	Ports           []uint32   `json:"ports" example:"10005"`
 }
 
 // ChallengeDetails is an extended struct for admin use, containing additional fields.
@@ -165,10 +161,12 @@ type SubmissionResp struct {
 	Cheating  bool      `json:"cheating" example:"false"`
 }
 
-type FlagSubmitResp struct {
+type ChallengeSubmitResponse struct {
 	Message string `json:"message" example:"Your answer is correct"`
 	Success bool   `json:"success" example:"true"`
 }
+
+type FlagSubmitResp = ChallengeSubmitResponse
 
 type UsersStatisticsResp struct {
 	TotalRegisteredUsers uint `json:"total_registered_users" example:"120"`

@@ -2,16 +2,16 @@ package manager
 
 import (
 	"archive/zip"
-	"bytes"
 	"fmt"
-	"github.com/sdslabs/beastv4/core/cache"
 	"io"
 	"io/ioutil"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"text/template"
+	"sync"
+
+	"github.com/sdslabs/beastv4/core/cache"
 
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
@@ -20,34 +20,11 @@ import (
 	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	coreUtils "github.com/sdslabs/beastv4/core/utils"
-	tools "github.com/sdslabs/beastv4/templates"
 	"github.com/sdslabs/beastv4/utils"
 
 	"github.com/BurntSushi/toml"
 	log "github.com/sirupsen/logrus"
 )
-
-type BeastBareDockerfile struct {
-	DockerBaseImage      string
-	Ports                string
-	AptDeps              string
-	SetupScripts         []string
-	Executables          []string
-	RunCmd               string
-	EnvironmentVariables map[string]string
-	MountVolume          string
-	XinetdService        bool
-	XinetdConf           string
-	RunRoot              bool
-	Entrypoint           string
-	SetupCommand         string
-}
-
-type BeastXinetdConf struct {
-	Port        string
-	ServicePath string
-	ServiceName string
-}
 
 type ChallengePreview struct {
 	Name            string
@@ -81,6 +58,9 @@ func ValidateChallengeConfig(challengeDir string) error {
 	}
 
 	challengeName := filepath.Base(challengeDir)
+	if err := utils.ValidateChallengeName(config.Challenge.Metadata.Name); err != nil {
+		return fmt.Errorf("invalid challenge name %q: %w", config.Challenge.Metadata.Name, err)
+	}
 	if challengeName != config.Challenge.Metadata.Name {
 		return fmt.Errorf("name of the challenge directory(%s) should match the name provided in the config file(%s)", challengeName, config.Challenge.Metadata.Name)
 	}
@@ -129,269 +109,6 @@ func getContextDirPath(dirPath string) (string, error) {
 	return absContextDir, nil
 }
 
-func emptyFunction(config *BeastBareDockerfile) {
-
-}
-
-func getCommandAndModifierForWebChall(language, framework, webRoot, port string) (string, func(*BeastBareDockerfile)) {
-	commands := make([]string, 0)
-	commands = append(commands, fmt.Sprintf("cd %s", filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)))
-
-	modifier := emptyFunction
-
-	switch language {
-	case "php":
-		switch framework {
-		case "apache":
-			modifier = func(config *BeastBareDockerfile) {
-				if _, ok := config.EnvironmentVariables["APACHE_DOCUMENT_ROOT"]; !ok {
-					config.EnvironmentVariables["APACHE_DOCUMENT_ROOT"] = filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)
-				}
-				setupCommands := make([]string, 0)
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -ri -e 's!80!%v!g' /etc/apache2/ports.conf", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -ri -e 's!80!%v!g' /etc/apache2/sites-enabled/000-default.conf", port))
-				setupCommands = append(setupCommands, "sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/sites-enabled/000-default.conf /etc/apache2/sites-available/*.conf")
-				setupCommands = append(setupCommands, "sed -ri -e 's!/var/www/!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/apache2.conf /etc/apache2/conf-available/*.conf")
-				config.SetupCommand = strings.Join(setupCommands, " && ")
-				config.RunRoot = true
-			}
-			commands = append(commands, "docker-php-entrypoint apache2-foreground")
-		case "nginx":
-			modifier = func(config *BeastBareDockerfile) {
-				setupCommands := make([]string, 0)
-				setupCommands = append(setupCommands, "cp /usr/local/etc/php/php.ini-production /usr/local/etc/php/php.ini")
-				setupCommands = append(setupCommands, "sed -i -e 's!listen = 9000!listen = /var/run/php-fpm.sock!g' /usr/local/etc/php-fpm.d/zz-docker.conf")
-				setupCommands = append(setupCommands, "echo 'listen.mode = 0666' >> /usr/local/etc/php-fpm.d/zz-docker.conf")
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!listen 80 default_server;!listen %v;!g' /etc/nginx/sites-available/default", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!listen [::]:80 default_server;!listen [::]:%v;!g' /etc/nginx/sites-available/default", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!root /var/www/html;!root %v;!g' /etc/nginx/sites-available/default", filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)))
-				setupCommands = append(setupCommands, "sed -i -e 's!index index.html!index index.php index.html!g' /etc/nginx/sites-available/default")
-				setupCommands = append(setupCommands, `sed -i -e 's!#location ~ \\\\\\.php$ {!location ~ \\\\\\.php$ {include snippets/fastcgi-php.conf;fastcgi_pass unix:/var/run/php-fpm.sock;}!g' /etc/nginx/sites-available/default`)
-
-				config.SetupCommand = strings.Join(setupCommands, " && ")
-				config.AptDeps = config.AptDeps + " nginx"
-				config.RunRoot = true
-			}
-			commands = append(commands, "php-fpm -D")
-			commands = append(commands, "/etc/init.d/nginx start")
-			commands = append(commands, "exec tail -f /var/log/nginx/*")
-
-		default:
-			commands = append(commands, fmt.Sprintf("php -S 0.0.0.0:%v", port))
-		}
-	case "node":
-		commands = append(commands, "npm install")
-		commands = append(commands, fmt.Sprintf("node server.js %v", port))
-	case "python":
-		switch framework {
-		case "django":
-			commands = append(commands, fmt.Sprintf("python manage.py runserver 0.0.0.0:%v", port))
-		case "flask":
-			commands = append(commands, fmt.Sprintf("flask run --host=0.0.0.0 --port=%v", port))
-		default:
-			return "", modifier
-		}
-	default:
-		return "", modifier
-	}
-
-	return strings.Join(commands, " && "), modifier
-}
-
-// This function provides the run command and image for a particular type of web challenge
-//
-//   - webRoot:  relative path to web challenge directory
-//
-//   - port:     web port
-//
-//   - challengeInfo
-//
-//     It returns the run command for challenge
-//     and the docker base image corresponding to language
-func GetWebChallSetup(webRoot, port string, challengeInfo []string) (string, string, func(*BeastBareDockerfile)) {
-	length := len(challengeInfo)
-	reqLength := 4
-
-	if length < reqLength {
-		for i := length; i < reqLength; i++ {
-			challengeInfo = append(challengeInfo, "default")
-		}
-	}
-
-	language := challengeInfo[1]
-	version := challengeInfo[2]
-	framework := challengeInfo[3]
-
-	cmd, modifier := getCommandAndModifierForWebChall(language, framework, webRoot, port)
-	image := core.DockerBaseImageForWebChall[language][version][framework]
-
-	return cmd, image, modifier
-}
-
-// From the provided configFIle path it generates the dockerfile for
-// the challenge and returns it as a string. This function again
-// assumes that the validation for the configFile is done beforehand
-// before calling this function.
-func GenerateDockerfile(config *cfg.BeastChallengeConfig) (string, error) {
-	log.Debug("Generating dockerfile")
-
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-
-	baseImage := config.Challenge.Env.BaseImage
-	runCmd := config.Challenge.Env.RunCmd
-	challengeType := config.Challenge.Metadata.Type
-	entrypoint := config.Challenge.Env.Entrypoint
-	setupScripts := config.Challenge.Env.SetupScripts
-	aptDeps := strings.Join(config.Challenge.Env.AptDeps[:], " ")
-	var xinetdService bool = false
-	xinetdConf := core.DEFAULT_XINETD_CONF_FILE
-	var executables []string
-	modifier := emptyFunction
-
-	// The challenge type we are looking at is service. This should be deployed
-	// using xinetd. The Dockerfile is different for this. Change the runCmd and the
-	// apt dependencies to add xinetd.
-	if challengeType == core.SERVICE_CHALLENGE_TYPE_NAME {
-		xinetdService = true
-		runCmd = cfg.SERVICE_CHALL_RUN_CMD
-		aptDeps = fmt.Sprintf("%s %s", cfg.SERVICE_CONTAINER_DEPS, aptDeps)
-		serviceExecutable := filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, config.Challenge.Env.ServicePath)
-		executables = append(executables, serviceExecutable)
-	} else if strings.HasPrefix(challengeType, "web") {
-		// Challenge type is web here, so set the required variables.
-		challengeInfo := strings.Split(challengeType, ":")
-		webPort := fmt.Sprint(config.Challenge.Env.DefaultPort)
-		var defaultRunCmd string
-		defaultRunCmd, baseImage, modifier = GetWebChallSetup(config.Challenge.Env.WebRoot, webPort, challengeInfo)
-
-		// runCmd can only be empty when the challenge has a web prefix.
-		if runCmd == "" {
-			runCmd = defaultRunCmd
-		}
-	}
-
-	if baseImage == "" {
-		baseImage = core.DEFAULT_BASE_IMAGE
-	}
-
-	log.Debugf("Command type inside root[true/false] %v", xinetdService)
-
-	if entrypoint != "" {
-		entrypoint = filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, entrypoint)
-	}
-
-	data := BeastBareDockerfile{
-		DockerBaseImage:      baseImage,
-		Ports:                strings.Trim(strings.Replace(fmt.Sprint(config.Challenge.Env.Ports), " ", " ", -1), "[]"),
-		AptDeps:              aptDeps,
-		SetupScripts:         setupScripts,
-		RunCmd:               runCmd,
-		MountVolume:          filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, relativeStaticContentDir),
-		XinetdService:        xinetdService,
-		XinetdConf:           xinetdConf,
-		RunRoot:              xinetdService,
-		Executables:          executables,
-		Entrypoint:           entrypoint,
-		EnvironmentVariables: map[string]string{},
-	}
-
-	modifier(&data)
-
-	var dockerfile bytes.Buffer
-	log.Debugf("Preparing dockerfile template")
-	dockerfileTemplate, err := template.New("dockerfile").Parse(tools.BEAST_DOCKERFILE_TEMPLATE)
-	if err != nil {
-		return "", fmt.Errorf("error while parsing Dockerfile template :: %s", err)
-	}
-
-	log.Debugf("Executing dockerfile template with challenge config")
-	err = dockerfileTemplate.Execute(&dockerfile, data)
-	if err != nil {
-		return "", fmt.Errorf("error while executing Dockerfile template :: %s", err)
-	}
-
-	log.Debugf("Dockerfile generated for the challenge")
-	return dockerfile.String(), nil
-}
-
-// Generate dockerfile context for the challnge from the challenge config
-// file path provided as an argument.
-// The config provided must be a valid beast configuration, which is to be ensured by
-// the caller. It does not check if the config even exist or is valid. The validation
-// for the dockerfile should be done before calling this function. If the file does
-// not exist or there is some error  while parsing the setup file
-// this function will simply return the error without logging anything.
-func GenerateChallengeDockerfileCtx(config *cfg.BeastChallengeConfig) (string, error) {
-	log.Debug("Generating challenge dockerfile context from config")
-	file, err := ioutil.TempFile("", "Dockerfile.*")
-	if err != nil {
-		return "", fmt.Errorf("error while creating a tempfile for Dockerfile :: %s", err)
-	}
-	defer file.Close()
-
-	dockerfile, err := GenerateDockerfile(config)
-	if err != nil {
-		return "", err
-	}
-
-	_, err = file.WriteString(dockerfile)
-	if err != nil {
-		return "", fmt.Errorf("error while writing Dockerfile to file :: %s", err)
-	}
-
-	log.Debugf("Generated dockerfile lives in : %s", file.Name())
-	return file.Name(), nil
-}
-
-// Add any additional file contexts to the map additionalCtx which needs to be inside docker /challenge
-// directory.
-func appendAdditionalFileContexts(additionalCtx map[string]string, config *cfg.BeastChallengeConfig) error {
-	log.Debug("Adding additional required file context to docker context.")
-	// If the challenge type is service, we need to add xinetd configuration to the
-	// docker directory context.
-	if config.Challenge.Metadata.Type == core.SERVICE_CHALLENGE_TYPE_NAME {
-		if additionalCtx[core.DEFAULT_XINETD_CONF_FILE] == "" {
-			log.Debug("Challenge type is service, trying to embed xinetd configuration.")
-			file, err := ioutil.TempFile("", "xinetd.conf.*")
-			if err != nil {
-				return fmt.Errorf("error while creating a tempfile for xinetdconf :: %s", err)
-			}
-			defer file.Close()
-
-			var xinetd bytes.Buffer
-			xinetdTemplate, err := template.New("xinetd").Parse(tools.XINETD_CONFIGURATION_TEMPLATE)
-			if err != nil {
-				return fmt.Errorf("error while parsing Xinetd config template :: %s", err)
-			}
-
-			port := config.Challenge.Env.GetDefaultPort()
-
-			data := BeastXinetdConf{
-				Port:        fmt.Sprintf("%d", port),
-				ServiceName: config.Challenge.Metadata.Name,
-				ServicePath: filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, config.Challenge.Env.ServicePath),
-			}
-			err = xinetdTemplate.Execute(&xinetd, data)
-			if err != nil {
-				return fmt.Errorf("error while executing Xinetd Config template :: %s", err)
-			}
-
-			_, err = file.WriteString(xinetd.String())
-			if err != nil {
-				return fmt.Errorf("error while writing xinetd config to file :: %s", err)
-			}
-
-			log.Debugf("Successfully added xinetd config context in docker context.")
-			additionalCtx[core.DEFAULT_XINETD_CONF_FILE] = file.Name()
-		}
-	}
-
-	return nil
-}
-
 // This function assumes that the staging directory exist and thus does not check for the same
 // it is the responsibility of the caller to check for that. If stagingDir does not exist
 // then this function will not return error, it will simply skip copying all the files.
@@ -414,44 +131,80 @@ func copyAdditionalContextToStaging(fileCtx map[string]string, stagingDir string
 	log.Debugf("Copied additional context to staging directory")
 }
 
+func resolveChallengeEnvValue(challengeName, value string) string {
+	if value == "" || filepath.IsAbs(value) {
+		return value
+	}
+
+	stagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
+	if err := utils.ValidateFileExists(filepath.Join(stagingDir, value)); err == nil {
+		return filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, value)
+	}
+
+	if challDir := coreUtils.GetChallengeDir(challengeName); challDir != "" {
+		if err := utils.ValidateFileExists(filepath.Join(challDir, value)); err == nil {
+			return filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, value)
+		}
+	}
+
+	return value
+}
+
+var authorCreateMux sync.Mutex
+
 // TODO: Refactor this.
 func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.BeastChallengeConfig, defaultauthorpassword string) error {
+	if err := utils.ValidateChallengeName(config.Challenge.Metadata.Name); err != nil {
+		return fmt.Errorf("invalid challenge name %q: %w", config.Challenge.Metadata.Name, err)
+	}
+
+	cleanTags := utils.CleanStringSlice(config.Challenge.Metadata.Tags)
+	tags := make([]*database.Tag, len(cleanTags))
+	for i, tag := range cleanTags {
+		tags[i] = &database.Tag{
+			TagName: tag,
+		}
+		if err := database.QueryOrCreateTagEntry(tags[i]); err != nil {
+			return fmt.Errorf("error while querying the tags for challenge(%s) : %v", config.Challenge.Metadata.Name, err)
+		}
+	}
+
+	validAssets := utils.CleanStringSlice(config.Challenge.Metadata.Assets)
+	validPreReqs := utils.CleanStringSlice(config.Challenge.Metadata.PreReqs)
+	validLinks := utils.CleanStringSlice(config.Challenge.Metadata.AdditionalLinks)
+	if config.Challenge.Metadata.MaxPoints > 0 {
+		log.Debugf("Setting points for challenge %s equal to it's maxpoints = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.MaxPoints)
+		config.Challenge.Metadata.Points = config.Challenge.Metadata.MaxPoints
+	} else {
+		log.Debugf("MinPoints for challenge %s is not set. Setting it equal to its points = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.Points)
+		config.Challenge.Metadata.MaxPoints = config.Challenge.Metadata.Points
+	}
+	if config.Challenge.Metadata.MinPoints == 0 {
+		log.Debugf("MinPoints for challenge %s is not set. Setting it equal to its points = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.Points)
+		config.Challenge.Metadata.MinPoints = config.Challenge.Metadata.Points
+	}
+	if config.Challenge.Metadata.Difficulty == "" {
+		log.Debug("Setting difficulty to default(medium)")
+		config.Challenge.Metadata.Difficulty = "medium"
+	}
+
+	deploymentType := core.DEPLOYMENT_TYPES["standard_docker"]
+	if config.Challenge.Env.DockerCompose != "" {
+		deploymentType = core.DEPLOYMENT_TYPES["docker_compose"]
+	}
+
 	// Challenge is nil, which means the challenge entry does not exist
 	// So create a new challenge entry on the basis of the fields provided
 	// in the config file for the challenge.
 	if challEntry.Name == "" {
-		// For creating a new entry for the challenge first create an entry
-		// in the challenge table using the config file.
+		authorCreateMux.Lock()
 		userEntry, err := database.QueryFirstUserEntry("email", config.Author.Email)
 		if err != nil {
+			authorCreateMux.Unlock()
 			return fmt.Errorf("error while querying user with email %s", config.Author.Email)
 		}
 
-		tags := make([]*database.Tag, len(config.Challenge.Metadata.Tags))
-
-		for i, tag := range config.Challenge.Metadata.Tags {
-			tags[i] = &database.Tag{
-				TagName: tag,
-			}
-			if err = database.QueryOrCreateTagEntry(tags[i]); err != nil {
-				return fmt.Errorf("error while querying the tags for challenge(%s) : %v", config.Challenge.Metadata.Name, err)
-			}
-		}
-
-		users := make([]*database.User, len(config.Maintainers)+1)
-
-		for i, user := range config.Maintainers {
-			u, err := database.QueryFirstUserEntry("email", user.Email)
-			if err != nil {
-				return fmt.Errorf("error while querying user with email %s", user.Email)
-			}
-			users[i] = &u
-		}
-
 		if userEntry.Email == "" {
-			// if defaultauthorpassword == "" {
-			// 	return fmt.Errorf("User with the given email does not exist : %v. You can pass q flag with password to autogenerate authors in this case.", config.Author.Email)
-			// }
 			log.Infof("User with the given email does not exist : %v, creating this user", config.Author.Email)
 			newUser := database.User{
 				Name:      config.Author.Name,
@@ -461,47 +214,54 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			}
 			err = database.CreateUserEntry(&newUser)
 			if err != nil {
+				authorCreateMux.Unlock()
 				return err
 			}
 			log.Infof("Author with the email address %v is created", config.Author.Email)
-			// return nil
+			userEntry = newUser
 		} else {
 			if userEntry.Email != config.Author.Email &&
 				(userEntry.SshKey != config.Author.SSHKey || config.Author.SSHKey == "") &&
 				(userEntry.Name != config.Author.Name || config.Author.Name == "") &&
 				userEntry.Role != core.USER_ROLES["author"] {
+				authorCreateMux.Unlock()
 				return fmt.Errorf("ERROR, author details for %s did not match with the ones in database", userEntry.Email)
 			}
 		}
 
-		users[len(config.Maintainers)] = &userEntry
+		users := make([]*database.User, 0, len(config.Maintainers)+1)
+		for _, user := range config.Maintainers {
+			u, err := database.QueryFirstUserEntry("email", user.Email)
+			if err != nil {
+				authorCreateMux.Unlock()
+				return fmt.Errorf("error while querying user with email %s", user.Email)
+			}
+			if u.Email == "" {
+				log.Infof("Maintainer with email %s does not exist, creating user", user.Email)
+				newMaintainer := database.User{
+					Name:      user.Name,
+					AuthModel: auth.CreateModel(user.Email, defaultauthorpassword, core.USER_ROLES["author"]),
+					Email:     user.Email,
+					SshKey:    user.SSHKey,
+				}
+				if createErr := database.CreateUserEntry(&newMaintainer); createErr != nil {
+					authorCreateMux.Unlock()
+					return createErr
+				}
+				u = newMaintainer
+			}
+			users = append(users, &u)
+		}
+		authorCreateMux.Unlock()
 
-		assetsURL := make([]string, len(config.Challenge.Metadata.Assets))
-		copy(assetsURL, config.Challenge.Metadata.Assets)
-		if config.Challenge.Metadata.MaxPoints > 0 {
-			log.Debugf("Setting points for challenge %s equal to it's maxpoints = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.MaxPoints)
-			config.Challenge.Metadata.Points = config.Challenge.Metadata.MaxPoints
-		} else {
-			log.Debugf("MinPoints for challenge %s is not set. Setting it equal to its points = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.Points)
-			config.Challenge.Metadata.MaxPoints = config.Challenge.Metadata.Points
-		}
-		if config.Challenge.Metadata.MinPoints == 0 {
-			log.Debugf("MinPoints for challenge %s is not set. Setting it equal to its points = %d", config.Challenge.Metadata.Name, config.Challenge.Metadata.Points)
-			config.Challenge.Metadata.MinPoints = config.Challenge.Metadata.Points
-		}
+		users = append(users, &userEntry)
+
 		availableServerHostname := core.LOCALHOST
 		if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
-			availableServer, _ := remoteManager.ServerQueue.GetNextAvailableInstance()
-			availableServerHostname = availableServer.Name
-		}
-		if config.Challenge.Metadata.Difficulty == "" {
-			log.Debug("Setting difficulty to default(medium)")
-			config.Challenge.Metadata.Difficulty = "medium"
-		}
-
-		deploymentType := core.DEPLOYMENT_TYPES["standard_docker"]
-		if config.Challenge.Env.DockerCompose != "" {
-			deploymentType = core.DEPLOYMENT_TYPES["docker_compose"]
+			availableServer, err := remoteManager.ServerQueue.GetNextAvailableInstance()
+			if err == nil && availableServer.Name != "" {
+				availableServerHostname = availableServer.Name
+			}
 		}
 
 		*challEntry = database.Challenge{
@@ -512,13 +272,13 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			ContainerId:        coreUtils.GetTempContainerId(config.Challenge.Metadata.Name),
 			ImageId:            coreUtils.GetTempImageId(config.Challenge.Metadata.Name),
 			MaxAttemptLimit:    config.Challenge.Metadata.MaxAttemptLimit,
-			PreReqs:            strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
+			PreReqs:            strings.Join(validPreReqs, core.DELIMITER),
 			DynamicFlag:        config.Challenge.Metadata.DynamicFlag,
 			Flag:               config.Challenge.Metadata.Flag,
 			Type:               config.Challenge.Metadata.Type,
 			Description:        config.Challenge.Metadata.Description,
-			Assets:             strings.Join(assetsURL, core.DELIMITER),
-			AdditionalLinks:    strings.Join(config.Challenge.Metadata.AdditionalLinks, core.DELIMITER),
+			Assets:             strings.Join(validAssets, core.DELIMITER),
+			AdditionalLinks:    strings.Join(validLinks, core.DELIMITER),
 			Points:             config.Challenge.Metadata.Points,
 			MinPoints:          config.Challenge.Metadata.MinPoints,
 			MaxPoints:          config.Challenge.Metadata.MaxPoints,
@@ -550,6 +310,33 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 		database.Db.Model(challEntry).Association("Tags").Append(tags)
 
 		database.Db.Model(challEntry).Association("Users").Append(users)
+	} else {
+		updates := map[string]interface{}{
+			"Flag":               config.Challenge.Metadata.Flag,
+			"DynamicFlag":        config.Challenge.Metadata.DynamicFlag,
+			"Description":        config.Challenge.Metadata.Description,
+			"Difficulty":         config.Challenge.Metadata.Difficulty,
+			"MaxAttemptLimit":    config.Challenge.Metadata.MaxAttemptLimit,
+			"PreReqs":            strings.Join(validPreReqs, core.DELIMITER),
+			"Assets":             strings.Join(validAssets, core.DELIMITER),
+			"AdditionalLinks":    strings.Join(validLinks, core.DELIMITER),
+			"Instanced":          config.Challenge.Metadata.Instanced,
+			"InstanceExpiration": config.Challenge.Metadata.InstanceExpiration,
+			"DeploymentType":     deploymentType,
+			"Type":               config.Challenge.Metadata.Type,
+			"Format":             config.Challenge.Metadata.Type,
+			"MaxPoints":          config.Challenge.Metadata.MaxPoints,
+			"MinPoints":          config.Challenge.Metadata.MinPoints,
+		}
+		if !cfg.Cfg.CompetitionInfo.DynamicScore || challEntry.Points == 0 {
+			updates["Points"] = config.Challenge.Metadata.Points
+		}
+		if err := database.UpdateChallenge(challEntry, updates); err != nil {
+			return fmt.Errorf("error while updating challenge entry %s: %w", challEntry.Name, err)
+		}
+		if err := database.Db.Model(challEntry).Association("Tags").Replace(tags); err != nil {
+			log.Warnf("error while syncing tags for challenge %s: %v", challEntry.Name, err)
+		}
 	}
 
 	allocatedPorts, err := database.GetAllocatedPorts(*challEntry)
@@ -619,18 +406,23 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 	return nil
 }
 
-// Provides the Static Content Folder Name from the config
+// GetStaticContentDir returns the static asset root directory configured by challenge.env.static_dir,
+// or contextDir itself when static_dir is empty.
 func GetStaticContentDir(configFile, contextDir string) (string, error) {
 	var config cfg.BeastChallengeConfig
 	_, err := toml.DecodeFile(configFile, &config)
 	if err != nil {
 		return "", fmt.Errorf("error while decoding file : %s", configFile)
 	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
+	rawStaticDir := strings.TrimSpace(config.Challenge.Env.StaticContentDir)
+	if rawStaticDir == "" {
+		return filepath.Abs(contextDir)
 	}
-	return filepath.Join(contextDir, relativeStaticContentDir), nil
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if cleanStaticDir == "." {
+		return filepath.Abs(contextDir)
+	}
+	return utils.ResolvePathWithin(contextDir, cleanStaticDir)
 }
 
 // Takes and save the data to transaction table
@@ -667,22 +459,60 @@ func LogTransaction(identifier string, action string, authorization string) erro
 	return err
 }
 
-// Copies the Static content to the staging/static/folder
-func CopyToStaticContent(challengeName, staticContentDir string) error {
-	dirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-	err := utils.CreateIfNotExistDir(dirPath)
-	if err != nil {
+func stageDeclaredAssets(assets []string, srcRoot, dstRoot string) error {
+	if err := utils.CreateIfNotExistDir(dstRoot); err != nil {
+		return fmt.Errorf("create staged asset root %s: %w", dstRoot, err)
+	}
+	for _, asset := range utils.CleanStringSlice(assets) {
+		cleanAsset := filepath.Clean(filepath.FromSlash(asset))
+		srcPath, err := utils.ResolvePathWithin(srcRoot, cleanAsset)
+		if err != nil {
+			return fmt.Errorf("resolve asset %q: %w", asset, err)
+		}
+		if err := utils.ValidateFileExists(srcPath); err != nil {
+			return fmt.Errorf("asset %q does not exist in %s: %w", asset, srcRoot, err)
+		}
+		dstPath := filepath.Join(dstRoot, cleanAsset)
+		if err := utils.CreateIfNotExistDir(filepath.Dir(dstPath)); err != nil {
+			return fmt.Errorf("create staged asset parent dir for %q: %w", asset, err)
+		}
+		if err := utils.CopyFile(srcPath, dstPath); err != nil {
+			return fmt.Errorf("copy staged asset %q: %w", asset, err)
+		}
+	}
+	return nil
+}
+
+// CopyToStaticContent copies a configured static_dir subdirectory into staging/<challenge>/<static_dir>.
+func CopyToStaticContent(challengeName, staticDirRel, staticContentDir string) error {
+	rawStaticDir := strings.TrimSpace(staticDirRel)
+	if rawStaticDir == "" {
+		return nil
+	}
+	cleanStaticDir := filepath.Clean(filepath.FromSlash(rawStaticDir))
+	if cleanStaticDir == "." {
+		return nil
+	}
+	if !filepath.IsLocal(cleanStaticDir) {
+		return fmt.Errorf("invalid static_dir %q", staticDirRel)
+	}
+
+	stagingRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
+	dirPath := filepath.Join(stagingRoot, cleanStaticDir)
+	if utils.ValidateDirExists(dirPath) == nil {
+		if err := utils.RemoveDirRecursively(dirPath); err != nil {
+			return fmt.Errorf("clean existing staged static_dir: %w", err)
+		}
+	}
+	if err := utils.CreateIfNotExistDir(dirPath); err != nil {
 		return fmt.Errorf("error while copying static content : %v", err)
 	}
 
-	err = utils.ValidateDirExists(staticContentDir)
-	if err != nil {
-		log.Warnf("%s : There is no static directory inside challenge, skipping copy.", challengeName)
-		return nil
+	if err := utils.ValidateDirExists(staticContentDir); err != nil {
+		return fmt.Errorf("static_dir %q does not exist: %w", staticDirRel, err)
 	}
 
-	err = utils.CopyDirectory(staticContentDir, dirPath)
-	return err
+	return utils.CopyDirectory(staticContentDir, dirPath)
 }
 
 func GetAvailableChallenges() ([]string, error) {
@@ -728,7 +558,7 @@ func UnzipChallengeFolder(zipContextPath, dstPath string) (string, error) {
 	targetDir := filepath.Join(dstPath, strings.TrimSuffix(baseFileName, filepath.Ext(baseFileName)))
 
 	if err := os.MkdirAll(targetDir, os.ModePerm); err != nil {
-		log.Fatal(err)
+		return "", err
 	}
 
 	// 1. Open the zip file

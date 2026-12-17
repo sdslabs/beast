@@ -1,13 +1,16 @@
 [author]
-name = "hi"
-email = "hi@gmail.com"
-ssh_key = "hi"
+name = "fristonio"
+email = "contact+fristonio@sdslabs.co.in"
+ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "simple"
 flag = "BACKDOOR{SAMPLE_FLAG}"
 type = "bare"
+description = "A simple bare challenge running a TCP listener via socat."
+difficulty = "easy"
 points = 100
+tags = ["pwn", "bare"]
 
 [[challenge.metadata.hints]]
 text = "simple_hint_1"
@@ -18,11 +21,8 @@ text = "simple_hint_2"
 points = 20
 
 [challenge.env]
-apt_deps = ["gcc", "socat"]
-setup_scripts = ["setup.sh"]
-run_cmd = "socat tcp-l:10005,fork,reuseaddr exec:./pwn"
+docker_context = "Dockerfile"
 ports = [10005]
-default_port = 10005
 
 [resource]
 cpu_shares = 1024

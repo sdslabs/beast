@@ -1,14 +1,17 @@
 [author]
 name = "fristonio"
 email = "contact+fristonio@sdslabs.co.in"
-ssh_key = "ssh-rsa AAAAB3NzaC1y"
+ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "web-php"
 flag = "BACKDOOR{SAMPLE_WEB_FLAG}"
-type = "web:php:8.2:cli"
+type = "web"
+description = "A simple PHP 8.2 web challenge served via PHP built-in CLI server."
+difficulty = "easy"
 maxAttemptLimit = 3
 points = 200
+tags = ["web", "php"]
 
 [[challenge.metadata.hints]]
 text = "simple_hint_1"
@@ -18,11 +21,9 @@ points = 10
 text = "simple_hint_2"
 points = 20
 
-
 [challenge.env]
+docker_context = "Dockerfile"
 ports = [10002]
-web_root = "challenge"
-default_port = 10002
 
 [resource]
 cpu_shares = 1024

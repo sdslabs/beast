@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
@@ -34,11 +35,35 @@ func CheckStaticChallenge(chall database.Challenge) error {
 		return nil
 	}
 
-	assets := strings.Split(chall.Assets, core.DELIMITER)
+	stagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, chall.Name)
+	assetRoot := stagingDir
+
+	var challConfig config.BeastChallengeConfig
+	configPath := filepath.Join(stagingDir, core.CHALLENGE_CONFIG_FILE_NAME)
+	if _, err := toml.DecodeFile(configPath, &challConfig); err == nil {
+		if staticDir := strings.TrimSpace(challConfig.Challenge.Env.StaticContentDir); staticDir != "" {
+			cleanStaticDir := filepath.Clean(filepath.FromSlash(staticDir))
+			if cleanStaticDir != "." {
+				resolvedRoot, resolveErr := utils.ResolvePathWithin(stagingDir, cleanStaticDir)
+				if resolveErr != nil {
+					log.Error(resolveErr)
+					return fmt.Errorf("static chall: %s invalid static_dir: %w", chall.Name, resolveErr)
+				}
+				assetRoot = resolvedRoot
+			}
+		}
+	}
+
+	assets := utils.SplitDelimited(chall.Assets, core.DELIMITER)
 	for _, asset := range assets {
-		filepath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, chall.Name, core.BEAST_STATIC_FOLDER, asset)
-		err := utils.ValidateFileExists(filepath)
+		cleanAsset := filepath.Clean(filepath.FromSlash(asset))
+		assetPath, err := utils.ResolvePathWithin(assetRoot, cleanAsset)
 		if err != nil {
+			err = fmt.Errorf("static chall: %s not staged. Asset: %s Missing", chall.Name, asset)
+			log.Error(err)
+			return err
+		}
+		if err := utils.ValidateFileExists(assetPath); err != nil {
 			err = fmt.Errorf("static chall: %s not staged. Asset: %s Missing", chall.Name, asset)
 			log.Error(err)
 			return err
@@ -50,6 +75,15 @@ func CheckStaticChallenge(chall database.Challenge) error {
 // Check for container running or not.
 func containerProber(chall database.Challenge) error {
 	serverDeployed := chall.ServerDeployed
+	if chall.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
+		projectName := utils.ProjectNameNotInstanced(chall.Name)
+		if config.Cfg.UseLocalDockerDaemon(serverDeployed) {
+			return cr.VerifyComposeProjectRunning(projectName)
+		}
+		server := config.Cfg.AvailableServers[chall.ServerDeployed]
+		return remoteManager.VerifyComposeProjectRunningRemote(projectName, server)
+	}
+
 	if config.Cfg.UseLocalDockerDaemon(serverDeployed) {
 		containers, err := cr.SearchRunningContainerByFilter(map[string]string{"id": chall.ContainerId})
 		if err != nil || len(containers) <= 0 {

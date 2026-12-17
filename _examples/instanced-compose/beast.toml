@@ -1,7 +1,7 @@
 [author]
 name = "beast-admin"
 email = "admin@beast.local"
-ssh_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ"
+ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "instanced-compose"
@@ -13,7 +13,7 @@ difficulty = "medium"
 tags = ["web", "sql", "instanced"]
 maxAttemptLimit = 100
 instanced = true
-instance_expiration = 12
+instance_expiration = 900
 
 [[challenge.metadata.hints]]
 text = "Check for SQL injection vulnerabilities"
@@ -25,7 +25,6 @@ points = 50
 
 [challenge.env]
 docker_compose = "docker-compose.yml"
-default_port_var = "INSTANCE_PORT"
 
 [resource]
 cpu_shares = 1024

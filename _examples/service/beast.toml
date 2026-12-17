@@ -1,14 +1,18 @@
 [author]
 name = "fristonio"
 email = "contact+fristonio@sdslabs.co.in"
-ssh_key = "ssh-rsa AAAAB3NzaC1y"
+ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "service"
 flag = "CTF{sample_flag}"
 type = "service"
+description = "A standard xinetd service challenge hosted by Beast."
+difficulty = "easy"
 points = 100
 maxAttemptLimit = 10
+tags = ["pwn"]
+assets = ["pwn_me.c"]
 
 [[challenge.metadata.hints]]
 text = "simple_hint_1"
@@ -18,13 +22,9 @@ points = 10
 text = "simple_hint_2"
 points = 20
 
-
 [challenge.env]
-apt_deps = ["gcc", "socat"]
-setup_scripts = ["setup.sh"]
-service_path = "pwn"
+docker_context = "Dockerfile"
 ports = [10004]
-default_port = 10004
 
 [resource]
 cpu_shares = 1024
