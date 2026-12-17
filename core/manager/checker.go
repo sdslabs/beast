@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/sdslabs/beastv4/core"
+	"github.com/sdslabs/beastv4/core/cache"
 	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	coreUtils "github.com/sdslabs/beastv4/core/utils"
@@ -17,6 +19,63 @@ import (
 )
 
 const checkerArchive = core.SAD_CHECKER_DIR + ".tar.gz"
+
+// RunChallengeChecker runs a challenge's checker image against an instance.
+// Exit code 0 means the player solved it.
+func RunChallengeChecker(challenge *database.Challenge, instance *cache.Instance) (cr.ExecResult, error) {
+	failed := cr.ExecResult{ExitCode: 1}
+
+	// A redeploy or purge must not replace the image while a check is using it.
+	lock := lifecycleLock(challenge.Name)
+	lock.RLock()
+	defer lock.RUnlock()
+	current, err := database.QueryFirstChallengeEntry("name", challenge.Name)
+	if err != nil {
+		return failed, fmt.Errorf("query challenge %s: %w", challenge.Name, err)
+	}
+	if current.CheckerImageId == "" {
+		return failed, fmt.Errorf("challenge %s has no checker image", challenge.Name)
+	}
+	config, err := cfg.LoadChallengeConfig(filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name, core.CHALLENGE_CONFIG_FILE_NAME))
+	if err != nil {
+		return failed, fmt.Errorf("load challenge config: %w", err)
+	}
+	checker := config.Challenge.Checker
+	if checker == nil {
+		return failed, fmt.Errorf("challenge %s does not configure a checker", challenge.Name)
+	}
+
+	network, err := checkerNetwork(instance)
+	if err != nil {
+		return failed, fmt.Errorf("find checker network: %w", err)
+	}
+	run := cr.CheckerConfig{
+		ImageID:    current.CheckerImageId,
+		InstanceID: instance.InstanceID,
+		Network:    network,
+		Timeout:    time.Duration(checker.TimeoutSeconds()) * time.Second,
+	}
+	if checker.SharePID {
+		run.PIDContainer = instance.ContainerID
+	}
+	if cfg.Cfg.UseLocalDockerDaemon(instance.ServerDeployed) {
+		return cr.RunChecker(run)
+	}
+	return remoteManager.RunCheckerRemote(cfg.Cfg.AvailableServers[instance.ServerDeployed], run)
+}
+
+// checkerNetwork shares a single container's network, or joins the internal
+// network of a Compose project so the checker can reach every service.
+func checkerNetwork(instance *cache.Instance) (string, error) {
+	if instance.DeploymentType != core.DEPLOYMENT_TYPES["docker_compose"] {
+		return "container:" + instance.ContainerID, nil
+	}
+	if cfg.Cfg.UseLocalDockerDaemon(instance.ServerDeployed) {
+		return cr.GetSingleInternalNetworkForContainer(instance.ContainerID, core.HYDRA_NETWORK_NAME)
+	}
+	server := cfg.Cfg.AvailableServers[instance.ServerDeployed]
+	return remoteManager.GetSingleInternalNetworkForContainerRemote(server, instance.ContainerID, core.HYDRA_NETWORK_NAME)
+}
 
 // stageChecker keeps the checker's build context in its own archive, away from
 // the challenge context that is built into the player's container.
