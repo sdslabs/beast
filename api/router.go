@@ -149,6 +149,11 @@ func initGinRouter() *gin.Engine {
 			submitGroup.POST("/challenge", submitFlagHandler)
 		}
 
+		checkGroup := apiGroup.Group("/check")
+		{
+			checkGroup.POST("/challenge", checkChallengeHandler)
+		}
+
 		adminPanelGroup := apiGroup.Group("/admin", adminAuthorize)
 		{
 			adminPanelGroup.POST("/users/:action/:id", userActionHandler)
