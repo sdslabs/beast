@@ -15,7 +15,7 @@ import (
 	ginSwagger "github.com/swaggo/gin-swagger"
 	swaggerFiles "github.com/swaggo/gin-swagger/swaggerFiles"
 
-	_ "github.com/sdslabs/beastv4/api/docs"
+	"github.com/sdslabs/beastv4/api/docs"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
@@ -155,7 +155,11 @@ func RunBeastApiServer(ctx context.Context, port, defaultauthorpassword string, 
 	// Setup gin middlewares
 	router.Use(gin.Logger())
 
-	router.GET("/api/docs/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	if len(docs.SwaggerJSON()) > 0 {
+		router.GET("/api/docs/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	} else {
+		log.Warn("Swagger specification not generated; run `make swagger` to enable /api/docs")
+	}
 	router.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, HTTPPlainResp{
 			Message: WELCOME_TEXT,

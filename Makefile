@@ -2,6 +2,10 @@ GO := go
 AIR := $(shell $(GO) env GOPATH)/bin/air
 BEAST_BIN := $(if $(BEAST_OUTPUT),$(BEAST_OUTPUT),$(shell $(GO) env GOPATH)/bin/beast)
 
+# Pin the Swagger generator so the generated spec is reproducible.
+SWAG_VERSION ?= v1.16.4
+SWAG ?= $(GO) run github.com/swaggo/swag/cmd/swag@$(SWAG_VERSION)	
+
 pkgs  = $(shell $(GO) list ./... | grep -v vendor)
 
 help:
@@ -13,16 +17,24 @@ help:
 	@echo "* check_format: Check for formatting errors using gofmt"
 	@echo "* format: format the go files using go_fmt in the project directory."
 	@echo "* test: Run tests for beast"
+	@echo "* swagger: Generate the API specification used by the server"
+	@echo "* cmdref: Generate the CLI reference"
 	@echo ""
 
 # Build beast
-build:
+build: swagger
 	@BEAST_OUTPUT="$(BEAST_BIN)" ./scripts/build/build.sh
 
 # Run development environment
 dev: 
 	@echo "Starting development server for beast..."
 	@$(AIR)
+
+# Generate the API specification (not committed; embedded at build time).
+swagger:
+	@rm -f api/docs/swagger.json api/docs/swagger.yaml api/docs/docs.go
+	@rm -rf api/docs/swagger
+	@$(SWAG) init --dir api,core/database --generalInfo main.go --output api/docs --outputTypes json --parseInternal
 
 cmdref: build
 	@rm -rf docs/cmdref
@@ -60,10 +72,7 @@ requirements:
 	@echo ">>> Building beast extras..."
 	@./scripts/build/extras.sh
 
-swagger:
-	@$(GO) run github.com/swaggo/swag/cmd/swag@v1.16.4 init --generalInfo main.go --dir api --output api/docs --parseDependency
-
-docs: swagger
+docs: swagger cmdref
 	@rm -rf site/
 	@echo ">>> Building Documentation"
 	@mkdocs build --strict
@@ -73,4 +82,4 @@ installenv:
 	@echo 'Setting up environment for beast.'
 	@./scripts/installenv.sh
 
-.PHONY: build cmdref format test test-race integration-test check_format swagger docs installenv govet requirements
+.PHONY: build cmdref format test test-race integration-test check_format docs installenv govet requirements swagger
