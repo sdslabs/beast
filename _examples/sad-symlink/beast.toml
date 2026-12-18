@@ -1,0 +1,30 @@
+[author]
+name = "beast-admin"
+email = "admin@beast.local"
+
+[challenge.metadata]
+name = "sad-symlink"
+# Not used: sadserver challenges are solved through /api/check, not a flag.
+flag = "FLAG{sad-symlink-is-checked-not-flagged}"
+type = "service"
+description = "The app's settings file was replaced during a failed update. Restore it from the backup in /var/backups/app."
+points = 100
+difficulty = "easy"
+tags = ["sadserver", "linux"]
+maxAttemptLimit = 20
+instanced = true
+instance_expiration = 1800
+
+[challenge.env]
+ports = [22]
+default_port = 22
+
+[challenge.checker]
+share_pid = true
+timeout = 10
+
+[resource]
+cpu_shares = 512
+memory_limit = 268435456
+pids_limit = 100
+cpuslimit = 0.25

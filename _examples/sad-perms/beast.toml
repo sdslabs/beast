@@ -1,0 +1,29 @@
+[author]
+name = "beast-admin"
+email = "admin@beast.local"
+
+[challenge.metadata]
+name = "sad-perms"
+# Not used: sadserver challenges are solved through /api/check, not a flag.
+flag = "FLAG{sad-perms-is-checked-not-flagged}"
+type = "service"
+description = "The heartbeat service runs, but monitoring says it is dead. Find out why and fix it."
+points = 100
+difficulty = "easy"
+tags = ["sadserver", "linux"]
+maxAttemptLimit = 20
+instanced = true
+instance_expiration = 1800
+
+[challenge.env]
+ports = [22]
+default_port = 22
+
+[challenge.checker]
+share_pid = true
+
+[resource]
+cpu_shares = 512
+memory_limit = 268435456
+pids_limit = 100
+cpuslimit = 0.25

@@ -1,0 +1,29 @@
+[author]
+name = "beast-admin"
+email = "admin@beast.local"
+
+[challenge.metadata]
+name = "sad-web-down"
+# Not used: sadserver challenges are solved through /api/check, not a flag.
+flag = "FLAG{sad-web-down-is-checked-not-flagged}"
+type = "service"
+description = "The company website on port 80 is down. Get it serving the home page again."
+points = 100
+difficulty = "easy"
+tags = ["sadserver", "linux"]
+maxAttemptLimit = 20
+instanced = true
+instance_expiration = 1800
+
+[challenge.env]
+ports = [22]
+default_port = 22
+
+[challenge.checker]
+share_pid = false
+
+[resource]
+cpu_shares = 512
+memory_limit = 268435456
+pids_limit = 100
+cpuslimit = 0.25

@@ -1,0 +1,29 @@
+[author]
+name = "beast-admin"
+email = "admin@beast.local"
+
+[challenge.metadata]
+name = "sad-compose-redis"
+# Not used: sadserver challenges are solved through /api/check, not a flag.
+flag = "FLAG{sad-compose-redis-is-checked-not-flagged}"
+type = "service"
+description = "The status page on port 8080 says the cache is unreachable. Fix the app's settings."
+points = 200
+difficulty = "medium"
+tags = ["sadserver", "linux", "compose"]
+maxAttemptLimit = 20
+instanced = true
+instance_expiration = 1800
+
+[challenge.env]
+docker_compose = "docker-compose.yml"
+default_port_var = "SSH_PORT"
+
+[challenge.checker]
+timeout = 20
+
+[resource]
+cpu_shares = 512
+memory_limit = 268435456
+pids_limit = 100
+cpuslimit = 0.25
