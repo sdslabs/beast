@@ -105,6 +105,25 @@ Use `_examples/example.config.toml` as the annotated reference.
 
 Remote SSH users need access to Docker on their worker. That permission is root-equivalent; use a dedicated account and key. Beast runs argument-quoted commands and stores remote staging data under the SSH user's `~/.beast` directory.
 
+## Hydra network
+
+Only [checker challenges](ChallConfig.md#checker-challenges) need this. Their players get SSH and often `sudo`, so their instances run on a separate Docker network, `hydra-net`, which stops them from reaching each other, the host, or the internet. Run this on every Docker host that runs checker instances, as root or as a user with `sudo`:
+
+```bash
+./scripts/provision/hydra-net-setup.sh
+```
+
+The script creates the network and adds `iptables` rules to `DOCKER-USER` and `INPUT`. Beast refuses to spawn a checker challenge if the network is missing or allows traffic between containers, but it can't check the firewall. Confirm the rules yourself, and run the script again after a reboot if your rules aren't saved:
+
+```bash
+sudo iptables -S DOCKER-USER | grep beast:hydra-net
+sudo iptables -S INPUT | grep beast:hydra-net
+```
+
+`scripts/provision/hydra-net-teardown.sh` removes the network and the rules.
+
+For events where players get `sudo`, consider turning on Docker's `userns-remap` on that host, so root inside an instance isn't root on the host.
+
 ## Run
 
 ```bash
