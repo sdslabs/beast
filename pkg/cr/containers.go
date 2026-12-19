@@ -75,6 +75,11 @@ type CreateContainerConfig struct {
 	CPUsLimit float32
 	Memory    int64
 	PidsLimit int64
+
+	// CapAdd and AllowPrivilegeEscalation relax the default hardening. Only
+	// checker instances use them, because their players need sshd and sudo.
+	CapAdd                   []string
+	AllowPrivilegeEscalation bool
 }
 
 func (c *CreateContainerConfig) TrafficType() string {
@@ -242,7 +247,7 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 		NetworkMode:  container.NetworkMode(containerConfig.ContainerNetwork),
 		Resources:    resources,
 	}
-	applyDefaultContainerSecurity(hostConfig)
+	applyContainerSecurity(hostConfig, containerConfig)
 
 	createResp, err := cli.ContainerCreate(ctx, config, hostConfig, nil, nil, containerName)
 	if err != nil {
@@ -305,6 +310,14 @@ func readOnlyBindMounts(mounts map[string]string) []mount.Mount {
 func applyDefaultContainerSecurity(hostConfig *container.HostConfig) {
 	hostConfig.CapDrop = []string{"ALL"}
 	hostConfig.SecurityOpt = []string{"no-new-privileges"}
+}
+
+func applyContainerSecurity(hostConfig *container.HostConfig, containerConfig *CreateContainerConfig) {
+	applyDefaultContainerSecurity(hostConfig)
+	hostConfig.CapAdd = append(hostConfig.CapAdd, containerConfig.CapAdd...)
+	if containerConfig.AllowPrivilegeEscalation {
+		hostConfig.SecurityOpt = nil
+	}
 }
 
 func GetContainerStdLogs(containerID string) (*Log, error) {
