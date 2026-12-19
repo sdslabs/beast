@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,7 +17,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func SpawnInstance(challengeName, userID, username string) (*cache.Instance, error) {
+func SpawnInstance(challengeName, userID, username, userSSHKey string) (*cache.Instance, error) {
 	log.Infof("Spawning instance of challenge %s for user %s", challengeName, userID)
 
 	reservation, err := cache.ReserveSpawn(userID)
@@ -71,6 +72,15 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		return nil, fmt.Errorf("challenge %s has not been committed (no image available)", challengeName)
 	}
 
+	if config.Challenge.Checker != nil {
+		if strings.TrimSpace(userSSHKey) == "" {
+			return nil, fmt.Errorf("challenge %s is played over SSH; add an SSH public key to your account first", challengeName)
+		}
+		if challenge.CheckerImageId == "" {
+			return nil, fmt.Errorf("challenge %s has no checker image; it must be redeployed", challengeName)
+		}
+	}
+
 	serverDeployed := challenge.ServerDeployed
 	instanceID := uuid.New().String()[:12]
 	clearMarker, err := cache.MarkInstanceSpawning(instanceID)
@@ -82,7 +92,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	expirationSeconds := config.Challenge.Metadata.GetInstanceExpiration()
 	ttl := time.Duration(expirationSeconds) * time.Second
 
-	runtime, err := startRuntime(&challenge, &config, instanceID)
+	runtime, err := startInstanceRuntime(&challenge, &config, instanceID, userSSHKey)
 	if err != nil {
 		return nil, err
 	}
