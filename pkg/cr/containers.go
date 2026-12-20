@@ -502,12 +502,12 @@ func ComposeDownProject(projectName string) error {
 	return nil
 }
 
-// ComposePurgeProject runs compose down with volumes/images removal for an explicit -p name.
+// Keep explicitly tagged images: other projects can be using the same image.
 func ComposePurgeProject(projectName string) error {
 	log.Debugf("Purging docker compose project %s", projectName)
 
 	purgeOutput, err := runRuntimeCommand("docker", []string{"compose", "-p", projectName,
-		"down", "--remove-orphans", "--volumes", "--rmi", "all"}, runtimeCommandOptions{})
+		"down", "--remove-orphans", "--volumes", "--rmi", "local"}, runtimeCommandOptions{})
 	if err != nil {
 		return fmt.Errorf("docker compose purge failed for project %s: %v. Output: %s", projectName, err, purgeOutput)
 	}

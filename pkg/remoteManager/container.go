@@ -335,7 +335,7 @@ func ComposeDownProjectRemote(projectName string, server config.AvailableServer)
 // ComposePurgeProjectRemote purges a compose project by explicit -p name (shared or instanced).
 func ComposePurgeProjectRemote(projectName string, server config.AvailableServer) error {
 	log.Debugf("Purging docker compose project %s on remote", projectName)
-	purgeOutput, err := RunArgsOnServer(server, "docker", "compose", "-p", projectName, "down", "--remove-orphans", "--volumes", "--rmi", "all")
+	purgeOutput, err := RunArgsOnServer(server, "docker", "compose", "-p", projectName, "down", "--remove-orphans", "--volumes", "--rmi", "local")
 	if err != nil {
 		return fmt.Errorf("docker compose purge failed for project %s on remote: %v. Output: %s", projectName, err, purgeOutput)
 	}
