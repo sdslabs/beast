@@ -78,6 +78,9 @@ func ChallengesHealthProber(waitTime int) {
 	}
 
 	for _, chall := range challs {
+		if chall.Instanced {
+			continue // No shared container or port to probe.
+		}
 		if chall.Format != core.STATIC_CHALLENGE_TYPE_NAME {
 			allocatedPorts, err := database.GetAllocatedPorts(chall)
 			if err != nil {
