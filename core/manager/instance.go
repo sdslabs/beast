@@ -65,6 +65,12 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 	if challenge.ImageId == "" && config.Challenge.Env.DockerCompose == "" {
 		return nil, fmt.Errorf("challenge %s has not been committed (no image available)", challengeName)
 	}
+	if config.Challenge.Env.DockerCompose != "" || slices.Contains(config.Challenge.Env.Ports, core.SSH_PORT) {
+		if err := utils.ValidateSSHPublicKey(userSSHKey); err != nil {
+			return nil, fmt.Errorf("player SSH key required: %w", err)
+		}
+		userSSHKey = strings.TrimSpace(userSSHKey)
+	}
 
 	serverDeployed := challenge.ServerDeployed
 	if challenge.Status != core.DEPLOY_STATUS["deployed"] {
