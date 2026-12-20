@@ -75,6 +75,7 @@ func authorizeRoles(c *gin.Context, roles int) {
 		return
 	}
 	c.Set("authClaims", claims)
+	c.Set("authenticatedUser", user)
 	c.Next()
 }
 

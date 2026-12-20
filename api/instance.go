@@ -2,16 +2,15 @@ package api
 
 import (
 	"fmt"
-	"github.com/sdslabs/beastv4/core"
-	"strconv"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
-	coreUtils "github.com/sdslabs/beastv4/core/utils"
 )
 
 type InstanceResponse struct {
@@ -78,25 +77,10 @@ func spawnInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
-	instance, err := manager.SpawnInstance(challengeName, userID, username)
+	instance, err := manager.SpawnInstance(challengeName, userID, user.Username)
 	if err != nil {
 		if instance != nil {
 			ctx.JSON(http.StatusConflict, HTTPErrorResp{
@@ -130,22 +114,7 @@ func getUserInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instance, err := manager.GetUserInstance(userID, challengeName)
@@ -166,22 +135,7 @@ func getUserInstanceHandler(ctx *gin.Context) {
 // @Success 200 {array} api.InstanceResponse
 // @Router /api/instances [get]
 func getUserInstancesHandler(ctx *gin.Context) {
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instances, err := manager.GetUserInstances(userID)
@@ -192,13 +146,9 @@ func getUserInstancesHandler(ctx *gin.Context) {
 		return
 	}
 
-	var response []InstanceResponse
+	response := make([]InstanceResponse, 0, len(instances))
 	for _, instance := range instances {
 		response = append(response, instanceToResponse(instance))
-	}
-
-	if response == nil {
-		response = []InstanceResponse{}
 	}
 
 	ctx.JSON(http.StatusOK, response)
@@ -222,22 +172,7 @@ func extendInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instance, err := manager.GetUserInstance(userID, challengeName)
@@ -293,25 +228,10 @@ func killUserInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
-	err = manager.KillUserInstance(userID, challengeName)
+	err := manager.KillUserInstance(userID, challengeName)
 	if err != nil {
 		ctx.JSON(http.StatusNotFound, HTTPErrorResp{
 			Error: err.Error(),
@@ -339,13 +259,9 @@ func adminGetAllInstancesHandler(ctx *gin.Context) {
 		return
 	}
 
-	var response []AdminInstanceResponse
+	response := make([]AdminInstanceResponse, 0, len(instances))
 	for _, instance := range instances {
 		response = append(response, instanceToAdminResponse(instance))
-	}
-
-	if response == nil {
-		response = []AdminInstanceResponse{}
 	}
 
 	ctx.JSON(http.StatusOK, response)
