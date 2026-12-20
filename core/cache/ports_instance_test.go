@@ -224,7 +224,7 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		}
 	}
 
-	if err := DeleteInstanceMetadata(instanceID); err != nil {
+	if err := DeleteInstance(instanceID); err != nil {
 		t.Fatalf("delete instance metadata: %v", err)
 	}
 	if n, err := GetDeletionQueueLength(); err != nil || n != 0 {

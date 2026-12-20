@@ -444,32 +444,6 @@ func PendingInstanceDeletions() ([]string, error) {
 	return Cache.SMembers(ctx, utils.InstanceDeletionQueue).Result()
 }
 
-func DeleteInstanceMetadata(instanceID string) error {
-	if Cache == nil {
-		return fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	key := utils.InstanceToKey(instanceID)
-	expiryKey := utils.InstanceExpiryToKey(instanceID)
-
-	pipe := Cache.TxPipeline()
-	pipe.Del(ctx, key)
-	pipe.Del(ctx, expiryKey)
-	pipe.SRem(ctx, utils.InstancesSetKey, instanceID)
-	pipe.SRem(ctx, utils.InstanceDeletionQueue, instanceID)
-
-	_, err := pipe.Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to delete instance metadata: %w", err)
-	}
-
-	return nil
-}
-
 func GetDeletionQueueLength() (int64, error) {
 	ids, err := PendingInstanceDeletions()
 	return int64(len(ids)), err

@@ -209,9 +209,9 @@ func InstanceCleanupProber(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		QueueExpiredInstances()
 		ProcessInstanceDeletionQueue()
 		CleanupOrphanedInstanceContainers()
-		QueueExpiredInstances()
 		select {
 		case <-ctx.Done():
 			return
@@ -264,8 +264,6 @@ func QueueExpiredInstances() {
 }
 
 func ProcessInstanceDeletionQueue() {
-	instanceDeletionMutex.Lock()
-	defer instanceDeletionMutex.Unlock()
 	log.Debug("Processing instance deletion queue")
 
 	ids, err := cache.PendingInstanceDeletions()
@@ -274,29 +272,8 @@ func ProcessInstanceDeletionQueue() {
 		return
 	}
 	for _, id := range ids {
-		instance, err := cache.GetInstance(id)
-		if err != nil {
-			log.Warnf("Read pending instance %s: %v", id, err)
-			continue
-		}
-
-		log.Infof("Processing deletion for instance %s (challenge: %s, container: %s, server: %s)",
-			instance.InstanceID, instance.ChallengeName, instance.ContainerID, instance.ServerDeployed)
-
-		err = killInstanceContainer(instance.ContainerID, instance.DeploymentType, instance.InstanceID, instance.ChallengeName, instance.ServerDeployed)
-		if err != nil {
-			log.Warnf("Failed to kill container for instance %s: %v", instance.InstanceID, err)
-			continue
-		}
-
-		log.Infof("Successfully killed container for instance %s", instance.InstanceID)
-
-		if err := cache.FreeContainerPortsOnHost(instance.ServerDeployed, instance.PortOwnerID()); err != nil {
-			log.Warnf("Failed to free ports for instance %s: %v", instance.InstanceID, err)
-			continue
-		}
-		if err := cache.DeleteInstanceMetadata(instance.InstanceID); err != nil {
-			log.Warnf("Failed to delete metadata for instance %s: %v", instance.InstanceID, err)
+		if err := KillInstance(id); err != nil {
+			log.Warnf("Retry pending instance %s on next cleanup: %v", id, err)
 		}
 	}
 }
