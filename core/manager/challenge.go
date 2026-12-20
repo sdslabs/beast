@@ -650,12 +650,9 @@ func undeployChallenge(challengeName string, purge bool) error {
 		return fmt.Errorf("ChallengeName %s not valid", challengeName)
 	}
 
-	/* TODO: verify this cleanup */
 	if challenge.Instanced {
-		// Kill all active instances of this challenge before undeploying
 		if err := KillChallengeInstances(challengeName); err != nil {
-			log.Warnf("Error killing instances for challenge %s: %v", challengeName, err)
-			// Continue with undeploy even if some instances failed to kill
+			return fmt.Errorf("stop instances before undeploying %s: %w", challengeName, err)
 		}
 	} else {
 		if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
