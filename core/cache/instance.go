@@ -363,7 +363,7 @@ func CountUserInstances(userID string) (int, error) {
 		count++
 	}
 
-	return count, nil
+	return count, iter.Err()
 }
 
 func GetInstanceTTL(instanceID string) (time.Duration, error) {
