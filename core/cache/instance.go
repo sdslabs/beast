@@ -32,6 +32,32 @@ func (instance *Instance) PortOwnerID() string {
 	return instance.ContainerID
 }
 
+// IsInstanceKnown checks both keys in one Redis command so publishing metadata
+// and dropping the temporary marker cannot expose a gap to orphan cleanup.
+func IsInstanceKnown(id string) (bool, error) {
+	if Cache == nil {
+		return false, fmt.Errorf("redis cache not initialized")
+	}
+	n, err := Cache.Exists(context.Background(), utils.InstanceToKey(id), utils.InstanceSpawningToKey(id)).Result()
+	return n > 0, err
+}
+
+func MarkInstanceSpawning(id string) (func(), error) {
+	key := utils.InstanceSpawningToKey(id)
+	client := Cache
+	if client == nil {
+		return nil, fmt.Errorf("redis cache not initialized")
+	}
+	if err := client.Set(context.Background(), key, id, 10*time.Minute).Err(); err != nil {
+		return nil, err
+	}
+	return func() {
+		if err := client.Del(context.Background(), key).Err(); err != nil {
+			log.Warnf("clear spawn marker for %s: %v", id, err)
+		}
+	}, nil
+}
+
 func SaveInstance(instance *Instance, ttl time.Duration) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")

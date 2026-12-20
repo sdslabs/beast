@@ -72,7 +72,7 @@ func beastRedisACLRules(password string, db uint32) []string {
 		"reset", "on", ">" + password,
 		"~beast:*", "&" + coreCache.ExpiryChannel(db),
 		"+ping", "+select", "+client|setinfo",
-		"+get", "+set", "+del", "+expire", "+ttl", "+scan",
+		"+get", "+set", "+del", "+expire", "+ttl", "+scan", "+exists",
 		"+incr", "+pexpire",
 		"+sadd", "+srem", "+smembers", "+sismember",
 		"+lpush", "+rpop", "+llen",

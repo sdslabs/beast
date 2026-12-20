@@ -61,6 +61,11 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	serverDeployed := selectServerForInstance()
 
 	instanceID := uuid.New().String()[:12]
+	clearMarker, err := cache.MarkInstanceSpawning(instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("mark instance spawning: %w", err)
+	}
+	defer clearMarker()
 
 	expirationSeconds := config.Challenge.Metadata.GetInstanceExpiration()
 	ttl := time.Duration(expirationSeconds) * time.Second

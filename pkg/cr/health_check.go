@@ -8,6 +8,7 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
+	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -43,8 +44,12 @@ func CleanupOrphans() {
 			continue
 		}
 
-		_, err = cache.GetInstance(instanceID)
+		known, err := cache.IsInstanceKnown(instanceID)
 		if err != nil {
+			log.Warnf("Skipping orphan check for %s: %v", instanceID, err)
+			continue
+		}
+		if !known {
 			containerName := ""
 			if len(container.Names) > 0 {
 				containerName = strings.TrimPrefix(container.Names[0], "/")
@@ -79,16 +84,16 @@ func CleanupOrphanedComposeInstances() {
 	}
 
 	for _, projectName := range projectNames {
-		// Extract instance ID from project name: beast-instance-{encoded_challenge}-{instanceID}
-		parts := strings.Split(projectName, "-")
-		if len(parts) < 4 {
+		instanceID, ok := utils.ExtractInstanceIDFromComposeProjectName(projectName)
+		if !ok {
 			continue
 		}
-		instanceID := parts[len(parts)-1]
-
-		// Check if instance still exists in cache
-		_, err = cache.GetInstance(instanceID)
+		known, err := cache.IsInstanceKnown(instanceID)
 		if err != nil {
+			log.Warnf("Skipping orphan check for %s: %v", instanceID, err)
+			continue
+		}
+		if !known {
 			log.Infof("Removing orphaned compose instance project: %s (instance %s) on %s", projectName, instanceID, core.LOCALHOST)
 
 			err = composeDownOrphanProject(projectName)
