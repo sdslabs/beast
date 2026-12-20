@@ -11,11 +11,6 @@ RUN go mod download
 
 COPY . .
 
-RUN cp scripts/docker-enter /usr/bin/docker-enter && \
-    cp scripts/docker_enter /usr/bin/docker_enter && \
-    chmod u+s /usr/bin/docker_enter && \
-    gcc -o /usr/bin/importenv scripts/importenv.c
-
 RUN go install github.com/swaggo/swag/cmd/swag@v1.16.4
 
 RUN make build
@@ -42,10 +37,6 @@ RUN install -m 0755 -d /etc/apt/keyrings && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /go/bin/beast /usr/local/bin/beast
-
-COPY --from=builder /usr/bin/docker-enter /usr/local/bin/docker-enter
-COPY --from=builder /usr/bin/docker_enter /usr/local/bin/docker_enter
-COPY --from=builder /usr/bin/importenv /usr/local/bin/importenv
 
 COPY setup.sh /usr/local/bin/setup.sh
 RUN chmod +x /usr/local/bin/setup.sh
