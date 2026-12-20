@@ -249,6 +249,9 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			InstanceExpiration: config.Challenge.Metadata.InstanceExpiration,
 		}
 
+		if challEntry.Instanced {
+			challEntry.InstanceExpiration = config.Challenge.Metadata.GetInstanceExpiration()
+		}
 		err = database.CreateChallengeEntry(challEntry)
 		if err != nil {
 			return fmt.Errorf("error while creating chall entry with config : %s : %v", err, challEntry)

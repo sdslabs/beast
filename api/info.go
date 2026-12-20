@@ -11,9 +11,10 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/core"
+	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
-	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/utils"
 	"github.com/sdslabs/beastv4/pkg/auth"
@@ -198,22 +199,7 @@ func challengeInfoHandler(c *gin.Context) {
 		return
 	}
 
-	authHeader := c.GetHeader("Authorization")
-	username, err := utils.GetUser(authHeader)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "No Token Provided",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
+	user := c.MustGet("authenticatedUser").(database.User)
 
 	if len(challenges) > 0 && challenges[0].Status != "Undeployed" {
 		challenge := challenges[0]
@@ -253,25 +239,42 @@ func challengeInfoHandler(c *gin.Context) {
 			previousTries = 0
 
 		}
+		ports := []uint32{}
+		if challenge.Instanced {
+			instance, err := cache.GetUserInstance(fmt.Sprint(user.ID), challenge.Name)
+			if err == nil {
+				ports = instance.Port
+			} else if !errors.Is(err, redis.Nil) {
+				c.JSON(http.StatusServiceUnavailable, HTTPErrorResp{Error: "Cannot retrieve instance ports"})
+				return
+			}
+		} else {
+			for _, p := range challenge.Ports {
+				ports = append(ports, p.PortNo)
+			}
+		}
 		challMetadata := ChallengeMetadata{
-			Name:           challenge.Name,
-			ChallId:        challenge.ID,
-			Tags:           challengeTags,
-			CreatedAt:      challenge.CreatedAt,
-			Points:         challenge.Points,
-			SolvesNumber:   totalSolves,
-			SolveStatus:    solveStatus,
-			Difficulty:     challenge.Difficulty,
-			PreRequisite:   strings.Split(challenge.PreReqs, core.DELIMITER),
-			DeployedStatus: challenge.Status,
+			Instanced:          challenge.Instanced,
+			InstanceExpiration: challenge.InstanceExpiration,
+			Name:               challenge.Name,
+			ChallId:            challenge.ID,
+			Tags:               challengeTags,
+			CreatedAt:          challenge.CreatedAt,
+			Points:             challenge.Points,
+			SolvesNumber:       totalSolves,
+			SolveStatus:        solveStatus,
+			Difficulty:         challenge.Difficulty,
+			PreRequisite:       challengeList(challenge.PreReqs),
+			DeployedStatus:     challenge.Status,
 		}
 		challengeInfo := Challenge{
 			ChallengeMetadata: challMetadata,
 			Description:       challenge.Description,
 			Hints:             hintInfos,
 			Category:          challenge.Type,
-			Assets:            strings.Split(challenge.Assets, core.DELIMITER),
-			AdditionalLinks:   strings.Split(challenge.AdditionalLinks, core.DELIMITER),
+			Ports:             ports,
+			Assets:            challengeList(challenge.Assets),
+			AdditionalLinks:   challengeList(challenge.AdditionalLinks),
 			PreviousTries:     previousTries,
 			MaxAttemptLimit:   challenge.MaxAttemptLimit,
 			DeployedLink:      challenge.ServerDeployed,
@@ -296,6 +299,13 @@ func challengeInfoHandler(c *gin.Context) {
 			Error: "No challenge found with name: " + name,
 		})
 	}
+}
+
+func challengeList(value string) []string {
+	if value == "" {
+		return []string{}
+	}
+	return strings.Split(value, core.DELIMITER)
 }
 
 func canViewChallengeSecrets(user *database.User, challenge *database.Challenge) (bool, error) {
@@ -446,7 +456,7 @@ func challengesMetadataHandler(c *gin.Context) {
 				SolvesNumber:       totalSolves,
 				SolveStatus:        solveStatus,
 				Difficulty:         challenge.Difficulty,
-				PreRequisite:       strings.Split(challenge.PreReqs, core.DELIMITER),
+				PreRequisite:       challengeList(challenge.PreReqs),
 				DeployedStatus:     challenge.Status,
 				Instanced:          challenge.Instanced,
 				InstanceExpiration: challenge.InstanceExpiration,
@@ -470,7 +480,7 @@ func challengesMetadataHandler(c *gin.Context) {
 func availableImagesHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, AvailableImagesResp{
 		Message: "Available base images are",
-		Images:  cfg.Cfg.AllowedBaseImages,
+		Images:  config.Cfg.AllowedBaseImages,
 	})
 }
 

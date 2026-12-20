@@ -122,6 +122,7 @@ type ChallengeMetadata struct {
 
 type Challenge struct {
 	ChallengeMetadata
+	Ports []uint32 `json:"ports"`
 
 	Description     string     `json:"description" example:"A simple web challenge"`
 	Hints           []HintInfo `json:"hints"`
