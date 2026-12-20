@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/mail"
@@ -583,23 +584,44 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 		if err != nil {
 			return fmt.Errorf("extract compose ports: %w", err)
 		}
-		if len(portVariables) == 0 {
-			return errors.New("some port is required to be specified by the challenge")
-		}
-		if len(portVariables) > int(core.MAX_PORT_PER_CHALL) {
-			return fmt.Errorf("max ports allowed for challenge: %d given: %d", core.MAX_PORT_PER_CHALL, len(portVariables))
-		}
+		return config.setComposePorts(portVariables)
+	}
+	return nil
+}
 
-		config.PortVariables = portVariables
-		if config.DefaultPortVar == "" {
-			config.DefaultPortVar = config.PortVariables[0]
-			log.Warnf("default port variable is empty, settting it to %s", config.PortVariables[0])
-		}
-		if !utils.StringInSlice(config.DefaultPortVar, config.PortVariables) {
-			return fmt.Errorf("default port variable: %s was not found", config.DefaultPortVar)
+func (config *ChallengeEnv) LoadStagedComposePorts(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, "compose-ports.json"))
+	if err != nil {
+		return err
+	}
+	var portVariables []string
+	if err := json.Unmarshal(data, &portVariables); err != nil {
+		return err
+	}
+	return config.setComposePorts(portVariables)
+}
+
+func (config *ChallengeEnv) setComposePorts(portVariables []string) error {
+	if len(portVariables) == 0 {
+		return errors.New("some port is required to be specified by the challenge")
+	}
+	if len(portVariables) > int(core.MAX_PORT_PER_CHALL) {
+		return fmt.Errorf("max ports allowed for challenge: %d given: %d", core.MAX_PORT_PER_CHALL, len(portVariables))
+	}
+	for i, name := range portVariables {
+		if !environmentKeyPattern.MatchString(name) || utils.StringInSlice(name, portVariables[:i]) {
+			return fmt.Errorf("invalid or duplicate Compose port variable %q", name)
 		}
 	}
 
+	config.PortVariables = portVariables
+	if config.DefaultPortVar == "" {
+		config.DefaultPortVar = config.PortVariables[0]
+		log.Warnf("default port variable is empty, settting it to %s", config.PortVariables[0])
+	}
+	if !utils.StringInSlice(config.DefaultPortVar, config.PortVariables) {
+		return fmt.Errorf("default port variable: %s was not found", config.DefaultPortVar)
+	}
 	return nil
 }
 

@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,8 +45,24 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 
 	additionalCtx := make(map[string]string)
 	if config.Challenge.Env.DockerCompose != "" {
+		// Validate against the complete source tree. The controller keeps only
+		// a copy of the definition when the build runs on a remote worker.
+		if err := config.Challenge.Env.ExtractPortsCompose(contextDir); err != nil {
+			return err
+		}
+		data, err := json.Marshal(config.Challenge.Env.PortVariables)
+		if err != nil {
+			return err
+		}
+		portFile := filepath.Join(stagingDir, "compose-ports.json")
+		if err := utils.RemoveFileIfExists(portFile); err != nil {
+			return err
+		}
+		if err := os.WriteFile(portFile, data, 0600); err != nil {
+			return fmt.Errorf("stage Compose ports: %w", err)
+		}
 		dockerCompose = filepath.Join(challengeDir, config.Challenge.Env.DockerCompose)
-		err := utils.ValidateFileExists(dockerCompose)
+		err = utils.ValidateFileExists(dockerCompose)
 		if err != nil {
 			return err
 		}
