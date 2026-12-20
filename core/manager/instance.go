@@ -81,7 +81,6 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 
 	expirationSeconds := config.Challenge.Metadata.GetInstanceExpiration()
 	ttl := time.Duration(expirationSeconds) * time.Second
-	expiresAt := time.Now().Add(ttl)
 
 	var port uint32
 	var containerID string
@@ -153,6 +152,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		}
 	}
 
+	now := time.Now()
 	instance := &cache.Instance{
 		InstanceID:     instanceID,
 		ChallengeName:  challengeName,
@@ -161,8 +161,8 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		Port:           port,
 		UserID:         userID,
 		Username:       username,
-		CreatedAt:      time.Now(),
-		ExpiresAt:      expiresAt,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(ttl),
 		DeploymentType: deploymentType,
 		ServerDeployed: serverDeployed,
 	}
