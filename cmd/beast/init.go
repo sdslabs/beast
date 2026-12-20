@@ -126,7 +126,15 @@ func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig
 		}
 	}
 
-	_, err = cache.ACLSetUser(ctx, configuration.User, "on", ">"+configuration.Password, "~beast:*", "+@all").Result()
+	if configuration.User == "" || configuration.User == "default" || configuration.Password == "" {
+		return fmt.Errorf("a dedicated Redis account and password are required")
+	}
+	_, err = cache.ACLSetUser(ctx, configuration.User, "reset", "on", ">"+configuration.Password,
+		"~beast:*", fmt.Sprintf("&__keyevent@%d__:expired", configuration.DB),
+		"+ping", "+select", "+client|setinfo", "+get", "+set", "+del", "+exists", "+expire", "+pexpire", "+ttl", "+scan",
+		"+sadd", "+srem", "+smembers", "+sismember", "+lpush", "+rpop", "+llen",
+		"+eval", "+multi", "+exec", "+discard", "+psubscribe", "+punsubscribe", "+config|get", "+config|set",
+		"+dump", "+pttl", "+restore", "+flushdb", "+psync", "+replconf").Result()
 	if err != nil {
 		return err
 	}
@@ -137,7 +145,7 @@ func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig
 		if strings.Contains(err.Error(), "not configured to use an ACL file") {
 			log.Warnln("Redis is not configured with an ACL file, falling back to CONFIG REWRITE to persist users...")
 			if rewriteErr := cache.Do(ctx, "config", "rewrite").Err(); rewriteErr != nil {
-				log.Warnf("Could not persist ACL via CONFIG REWRITE (%v). User configuration remains active in memory.", rewriteErr)
+				return fmt.Errorf("persist Redis service account: %w", rewriteErr)
 			} else {
 				log.Infoln("Successfully persisted ACL configuration via CONFIG REWRITE")
 			}
