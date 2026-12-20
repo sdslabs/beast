@@ -77,6 +77,7 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 		return false
 	}
 
+	entries := make(map[string]os.FileInfo)
 	err = filepath.Walk(contextDir,
 		func(path string, info os.FileInfo, err error) error {
 			if err != nil {
@@ -101,6 +102,7 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 				return fmt.Errorf("resolve archive path: %w", err)
 			}
 			header.Name = filepath.ToSlash(relativePath)
+			entries[header.Name] = info
 
 			if err := tarFileWriter.WriteHeader(header); err != nil {
 				return err
@@ -120,7 +122,10 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 			return err
 		})
 
-	// Add additional file to the tar.
+	if err != nil {
+		return fmt.Errorf("walk archive context: %w", err)
+	}
+	// A standard Compose file is already present in the walked context.
 	for fileName, filePath := range additionalCtx {
 		fileInfo, err := CheckPathValid(filePath)
 		if err != nil || !fileInfo.Mode().IsRegular() {
@@ -137,6 +142,13 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 			return fmt.Errorf("invalid additional archive name %q", fileName)
 		}
 		header.Name = filepath.ToSlash(cleanName)
+		if existing, ok := entries[header.Name]; ok {
+			if os.SameFile(existing, fileInfo) {
+				continue
+			}
+			return fmt.Errorf("conflicting archive entry %q", header.Name)
+		}
+		entries[header.Name] = fileInfo
 
 		if err := tarFileWriter.WriteHeader(header); err != nil {
 			return fmt.Errorf("write archive header for %s: %w", filePath, err)
@@ -157,17 +169,6 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 		}
 	}
 
-	if err != nil {
-		log.Errorf("Error while creating tar for directory : %s", contextDir)
-		log.Errorf("Removing corrupted tar which could not be created.")
-
-		remErr := os.Remove(target)
-		if remErr != nil {
-			log.Errorf("Error while removing the corrupted tar file")
-		}
-
-		return fmt.Errorf("error while creating Tar :: %s", err)
-	}
 	if err := tarFileWriter.Close(); err != nil {
 		return fmt.Errorf("finalize tar archive: %w", err)
 	}
