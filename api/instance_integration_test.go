@@ -135,4 +135,42 @@ default_port = 8081
 	request("GET", path, alice, 404, nil)
 	request("POST", path+"/spawn", bob, 200, nil) // only two ports: teardown must release both
 	request("DELETE", path, bob, 200, nil)
+
+	// A non-default filename catches builds that silently use docker-compose.yml.
+	name := schema + "-compose"
+	dir = filepath.Join(t.TempDir(), name)
+	check(os.Mkdir(dir, 0700))
+	check(os.WriteFile(filepath.Join(dir, "beast.toml"), []byte(fmt.Sprintf(`[author]
+name = "author"
+email = "author@example.com"
+[challenge.metadata]
+name = "%s"
+type = "web"
+instanced = true
+flag = "flag{private}"
+points = 100
+[challenge.env]
+docker_compose = "stack.yml"
+default_port_var = "WEB_PORT"
+`, name)), 0600))
+	check(os.WriteFile(filepath.Join(dir, "stack.yml"), []byte(`services:
+  web:
+    image: python:3.12-slim-bookworm
+    command: ["python","-m","http.server","8081"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 50
+    ports: ["${WEB_PORT}:8081", "${API_PORT}:8080"]
+`), 0600))
+	check(manager.StartDeployPipeline(dir, false, false, false))
+	defer manager.KillChallengeInstances(name)
+	path = "instances/" + name
+	var stack InstanceResponse
+	request("POST", path+"/spawn", bob, 200, &stack)
+	if len(stack.Port) != 2 || stack.Port[1] != stack.DefaultPort {
+		t.Fatalf("wrong Compose host port order: %+v", stack)
+	}
+	request("DELETE", path, bob, 200, nil)
 }

@@ -2,7 +2,6 @@ package cr
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -389,7 +388,7 @@ func DeployContainerFromCompose(challengeName string, projectName string, staged
 	arguments := []string{"compose",
 		"-f", composeFile,
 		"-p", projectName,
-		"up", "-d"}
+		"up", "--wait", "--wait-timeout", "90"}
 
 	environment := os.Environ()
 	for variable, port := range ports {
@@ -402,10 +401,6 @@ func DeployContainerFromCompose(challengeName string, projectName string, staged
 		return "", cleanupFailedComposeDeployment(projectName, fmt.Errorf("run docker compose up: %w", err))
 	}
 
-	if err := validateAllComposeServicesRunning(projectName, challengeName); err != nil {
-		return "", cleanupFailedComposeDeployment(projectName, err)
-	}
-
 	primaryContainerId, err := getPrimaryComposeContainerId(projectName)
 	if err != nil {
 		return "", cleanupFailedComposeDeployment(projectName, fmt.Errorf("get primary container for challenge %s: %w", challengeName, err))
@@ -413,61 +408,6 @@ func DeployContainerFromCompose(challengeName string, projectName string, staged
 
 	log.Debugf("Verified challenge %s services are running. Primary container: %s", challengeName, primaryContainerId)
 	return primaryContainerId, nil
-}
-
-func validateAllComposeServicesRunning(projectName, challengeName string) error {
-	psOutput, err := runRuntimeCommand("docker", []string{"compose", "-p", projectName, "ps", "--format", "json"}, runtimeCommandOptions{})
-	if err != nil {
-		return fmt.Errorf("error checking container status after compose up for challenge %s: %w. Output:\n%s", challengeName, err, psOutput)
-	}
-
-	output := strings.TrimSpace(psOutput)
-	if output == "" {
-		return fmt.Errorf("no services found after compose up for challenge %s", challengeName)
-	}
-
-	type ComposeService struct {
-		ID      string `json:"ID"`
-		Name    string `json:"Name"`
-		Service string `json:"Service"`
-		State   string `json:"State"`
-		Status  string `json:"Status"`
-	}
-
-	var services []ComposeService
-	var notRunningServices []string
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		var service ComposeService
-		if err := json.Unmarshal([]byte(line), &service); err != nil {
-			log.Warnf("Failed to parse compose service JSON: %v. Line: %s", err, line)
-			continue
-		}
-
-		services = append(services, service)
-
-		if service.State != "running" && !strings.HasPrefix(service.Status, "Up") {
-			notRunningServices = append(notRunningServices, service.Service)
-			log.Warnf("Service %s is not running. State: %s, Status: %s", service.Service, service.State, service.Status)
-		} else {
-			log.Debugf("Service %s (name: %s) is running with status: %s", service.Service, service.Name, service.Status)
-		}
-	}
-
-	if len(services) == 0 {
-		return fmt.Errorf("no services detected for challenge %s", challengeName)
-	}
-
-	if len(notRunningServices) > 0 {
-		return fmt.Errorf("services not running for challenge %s: %v", challengeName, notRunningServices)
-	}
-
-	log.Debugf("Verified all %d services are running for challenge %s", len(services), challengeName)
-	return nil
 }
 
 // gets the first container ID from a compose project
