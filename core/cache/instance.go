@@ -239,7 +239,6 @@ func GetAllInstances() ([]*Instance, error) {
 		key := utils.InstanceToKey(id)
 		data, err := Cache.Get(ctx, key).Bytes()
 		if err != nil {
-			Cache.SRem(ctx, utils.InstancesSetKey, id)
 			continue
 		}
 
@@ -274,7 +273,6 @@ func GetChallengeInstances(challengeName string) ([]*Instance, error) {
 		key := utils.InstanceToKey(id)
 		data, err := Cache.Get(ctx, key).Bytes()
 		if err != nil {
-			Cache.SRem(ctx, utils.InstancesSetKey, id)
 			continue
 		}
 
@@ -315,12 +313,11 @@ func DeleteInstance(instanceID string) error {
 
 	userKey := utils.UserChallengeToKey(instance.UserID, instance.ChallengeName)
 	expiryKey := utils.InstanceExpiryToKey(instanceID)
-	pipe := Cache.TxPipeline()
-	pipe.Del(ctx, key)
-	pipe.Del(ctx, userKey)
-	pipe.Del(ctx, expiryKey)
-	pipe.SRem(ctx, utils.InstancesSetKey, instanceID)
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := Cache.Eval(ctx, `
+		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
+		redis.call("DEL", KEYS[1], KEYS[3])
+		redis.call("SREM", KEYS[4], ARGV[1])
+		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey}, instanceID).Err(); err != nil {
 		return fmt.Errorf("delete instance metadata: %w", err)
 	}
 
@@ -367,12 +364,18 @@ func ExtendInstance(instanceID string, additionalTime time.Duration) error {
 
 	userKey := utils.UserChallengeToKey(instance.UserID, instance.ChallengeName)
 	expiryKey := utils.InstanceExpiryToKey(instanceID)
-	pipe := Cache.TxPipeline()
-	pipe.Set(ctx, key, updatedData, 0)
-	pipe.Set(ctx, expiryKey, instanceID, newTTL)
-	pipe.Expire(ctx, userKey, newTTL)
-	if _, err := pipe.Exec(ctx); err != nil {
+	updated, err := Cache.Eval(ctx, `
+		if redis.call("GET", KEYS[2]) ~= ARGV[1] or redis.call("GET", KEYS[3]) ~= ARGV[1]
+			or redis.call("GET", KEYS[1]) ~= ARGV[2] then return 0 end
+		redis.call("SET", KEYS[1], ARGV[3])
+		redis.call("PEXPIRE", KEYS[2], ARGV[4])
+		redis.call("PEXPIRE", KEYS[3], ARGV[4])
+		return 1`, []string{key, userKey, expiryKey}, instanceID, data, updatedData, newTTL.Milliseconds()).Int()
+	if err != nil {
 		return fmt.Errorf("extend instance metadata: %w", err)
+	}
+	if updated == 0 {
+		return fmt.Errorf("instance lease expired or changed")
 	}
 
 	log.Debugf("Extended instance %s by %v, new expiration: %v", instanceID, additionalTime, newExpiresAt)
@@ -431,7 +434,6 @@ func QueueInstanceForDeletion(instanceID string) error {
 
 	data, err := Cache.Get(ctx, key).Bytes()
 	if err != nil {
-		Cache.SRem(ctx, utils.InstancesSetKey, instanceID)
 		return fmt.Errorf("instance not found: %w", err)
 	}
 
@@ -441,18 +443,21 @@ func QueueInstanceForDeletion(instanceID string) error {
 		return fmt.Errorf("failed to unmarshal instance: %w", err)
 	}
 
-	pipe := Cache.TxPipeline()
-	pipe.LPush(ctx, utils.InstanceDeletionQueue, data)
-	pipe.SRem(ctx, utils.InstancesSetKey, instanceID)
-
 	userKey := utils.UserChallengeToKey(instance.UserID, instance.ChallengeName)
 	expiryKey := utils.InstanceExpiryToKey(instanceID)
-	pipe.Del(ctx, userKey)
-	pipe.Del(ctx, expiryKey)
-
-	_, err = pipe.Exec(ctx)
+	// The event can arrive after an extension or after a replacement has spawned.
+	queued, err := Cache.Eval(ctx, `
+		if redis.call("EXISTS", KEYS[3]) == 1 or redis.call("GET", KEYS[1]) ~= ARGV[2]
+			or redis.call("SISMEMBER", KEYS[4], ARGV[1]) == 0 then return 0 end
+		redis.call("LPUSH", KEYS[5], ARGV[2])
+		redis.call("SREM", KEYS[4], ARGV[1])
+		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
+		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID, data).Int()
 	if err != nil {
 		return fmt.Errorf("failed to queue instance for deletion: %w", err)
+	}
+	if queued == 0 {
+		return nil
 	}
 
 	log.Debugf("Queued instance %s for deletion (user: %s, challenge: %s)",
@@ -575,8 +580,7 @@ func GetExpiredInstances() ([]*Instance, error) {
 		key := utils.InstanceToKey(id)
 		data, err := Cache.Get(ctx, key).Bytes()
 		if err != nil {
-			Cache.SRem(ctx, utils.InstancesSetKey, id)
-			continue
+			return nil, fmt.Errorf("read expiring instance %s: %w", id, err)
 		}
 
 		var instance Instance
