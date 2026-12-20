@@ -19,11 +19,8 @@ points = 20
 
 
 [challenge.env]
-apt_deps = ["gcc", "php*-mysql"]
-setup_scripts = ["setup.sh"]
-ports = [10004]
-web_root = "challenge"
-default_port = 10004
+docker_compose = "docker-compose.yml"
+default_port_var = "APP_PORT"
 
 [resource]
 cpu_shares = 512

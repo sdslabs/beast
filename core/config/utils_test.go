@@ -231,7 +231,7 @@ func TestChallengeEnvRejectsInvalidPortsAndEnvironmentKeys(t *testing.T) {
 	defer func() { Cfg = previous }()
 	env := ChallengeEnv{
 		Ports:           []uint32{8080},
-		RunCmd:          "true",
+		DockerCtx:       "value",
 		EnvironmentVars: []EnvironmentVar{{Key: "BAD-NAME", Value: "value"}},
 	}
 	if err := env.ValidateRequiredFields("bare", dir); err == nil || !strings.Contains(err.Error(), "environment variable key") {

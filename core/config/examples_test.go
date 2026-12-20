@@ -31,6 +31,9 @@ func TestMaintainedExamplesValidate(t *testing.T) {
 			if err := configuration.ValidateRequiredFields(challengeDir); err != nil {
 				t.Fatal(err)
 			}
+			if configuration.Challenge.Metadata.Name != filepath.Base(challengeDir) {
+				t.Fatal("deployment requires the metadata name to match the directory")
+			}
 		})
 	}
 }

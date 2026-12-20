@@ -40,9 +40,6 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	challengeConfig := filepath.Join(contextDir, core.CHALLENGE_CONFIG_FILE_NAME)
 	log.Debugf("Reading challenge config from : %s", challengeConfig)
 
-	var dockerfileCtx, serviceConfig, dockerCompose string
-	dockerfileProvided := false
-
 	additionalCtx := make(map[string]string)
 	if config.Challenge.Env.DockerCompose != "" {
 		// Validate against the complete source tree. The controller keeps only
@@ -61,56 +58,10 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 		if err := os.WriteFile(portFile, data, 0600); err != nil {
 			return fmt.Errorf("stage Compose ports: %w", err)
 		}
-		dockerCompose = filepath.Join(challengeDir, config.Challenge.Env.DockerCompose)
-		err = utils.ValidateFileExists(dockerCompose)
-		if err != nil {
-			return err
-		}
-		additionalCtx["docker-compose.yml"] = dockerCompose
-		log.Debug("Got docker-compose file from the challenge config")
+		additionalCtx["docker-compose.yml"] = filepath.Join(contextDir, config.Challenge.Env.DockerCompose)
 	} else {
-
-		if config.Challenge.Env.DockerCtx != "" {
-			dockerfileProvided = true
-			dockerfileCtx = filepath.Join(challengeDir, config.Challenge.Env.DockerCtx)
-			err := utils.ValidateFileExists(dockerfileCtx)
-			if err != nil {
-				return err
-			}
-			log.Debug("Got dockerfile context from the challenge config")
-		} else {
-			config.Challenge.Env.DockerCtx = core.DEFAULT_DOCKER_FILE
-			dockerfileCtx, err = GenerateChallengeDockerfileCtx(config)
-			if err != nil {
-				return err
-			}
-			log.Debug("Generated dockerfile context for the challenge")
-		}
-
-		if config.Challenge.Metadata.Type == core.SERVICE_CHALLENGE_TYPE_NAME {
-			if config.Challenge.Env.XinetdConf != "" {
-				serviceConfig = filepath.Join(challengeDir, config.Challenge.Env.XinetdConf)
-				err := utils.ValidateFileExists(serviceConfig)
-				if err != nil {
-					return err
-				}
-				additionalCtx[core.DEFAULT_XINETD_CONF_FILE] = serviceConfig
-			}
-		}
-		additionalCtx["Dockerfile"] = dockerfileCtx
+		additionalCtx["Dockerfile"] = filepath.Join(contextDir, config.Challenge.Env.DockerCtx)
 	}
-
-	// Here we try to add all the additional context that are required like xinetd.conf
-	// instead of mounting these files inside the container, since we want reproducibility
-	// in the docker build if we provide the tar file to author himself. Embedding these
-	// files inside the tar itself will make the tar build to be reproducible anywhere.
-	err = appendAdditionalFileContexts(additionalCtx, config)
-	if err != nil {
-		return fmt.Errorf("error while adding additional context : %s", err)
-	}
-
-	// Copy those additional contexts to the staging area, so we can provide them for
-	// user to download.
 	for name, source := range additionalCtx {
 		target := filepath.Join(stagingDir, name)
 		if err := utils.RemoveFileIfExists(target); err != nil {
@@ -135,10 +86,8 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 
 	log.Debug("Starting to build Tar file for the challenge to stage")
 
-	if dockerfileProvided {
-		delete(additionalCtx, "Dockerfile")
-	}
-	err = utils.Tar(contextDir, utils.Gzip, stagingDir, additionalCtx, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
+	// Both runtime definitions already exist under their configured archive paths.
+	err = utils.Tar(contextDir, utils.Gzip, stagingDir, nil, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
 	if err != nil {
 		return err
 	}
@@ -232,7 +181,7 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			if err != nil {
 				return fmt.Errorf("error while checking if the challenge is staged on the remote server")
 			}
-			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, server, cr.BuildLimits{
+			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, config.Challenge.Env.DockerCtx, server, cr.BuildLimits{
 				CPUShares: config.Resources.CPUShares,
 				CPUs:      config.Resources.CPUsLimit,
 				Memory:    config.Resources.Memory,
@@ -495,6 +444,9 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 			if env.DockerCompose != "" {
 				err = env.LoadStagedComposePorts(challengeDir)
 			} else {
+				if env.DockerCtx == "" {
+					env.DockerCtx = core.DEFAULT_DOCKER_FILE
+				}
 				err = env.ExtractPorts()
 			}
 		}
