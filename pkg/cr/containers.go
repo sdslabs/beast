@@ -168,6 +168,20 @@ func StopAndRemoveContainer(containerId string) error {
 	return err
 }
 
+func (c CreateContainerConfig) DockerLabels() map[string]string {
+	project := utils.ProjectNameNotInstanced(c.ChallengeName)
+	labels := map[string]string{
+		"beast.challenge":             c.ChallengeName,
+		"com.sdslabs.beast.project":   project,
+		"com.docker.compose.project":  project,
+		"com.sdslabs.beast.challenge": c.ChallengeName,
+	}
+	for k, v := range c.Labels {
+		labels[k] = v
+	}
+	return labels
+}
+
 func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, error) {
 	if containerConfig == nil {
 		return "", errors.New("container configuration is required")
@@ -204,21 +218,11 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 		}}
 	}
 
-	labels := map[string]string{
-		"beast.challenge":             containerConfig.ChallengeName,
-		"com.sdslabs.beast.project":   utils.ProjectNameNotInstanced(containerConfig.ChallengeName),
-		"com.docker.compose.project":  utils.ProjectNameNotInstanced(containerConfig.ChallengeName),
-		"com.sdslabs.beast.challenge": containerConfig.ChallengeName,
-	}
-	for k, v := range containerConfig.Labels {
-		labels[k] = v
-	}
-
 	config := &container.Config{
 		Image:        containerConfig.ImageId,
 		ExposedPorts: portSet,
 		Env:          containerConfig.ContainerEnv,
-		Labels:       labels,
+		Labels:       containerConfig.DockerLabels(),
 	}
 
 	mountBindings := readOnlyBindMounts(containerConfig.MountsMap)

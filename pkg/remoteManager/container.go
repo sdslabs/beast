@@ -24,6 +24,18 @@ func CreateContainerFromImageRemote(containerConfig cr.CreateContainerConfig, se
 		return "", fmt.Errorf("invalid container resource limits: %w", err)
 	}
 	arguments := []string{"docker", "run", "-d", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true"}
+	if containerConfig.ContainerNetwork != "" {
+		arguments = append(arguments, "--network", containerConfig.ContainerNetwork)
+	}
+	labels := containerConfig.DockerLabels()
+	names := make([]string, 0, len(labels))
+	for name := range labels {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		arguments = append(arguments, "--label", name+"="+labels[name])
+	}
 	if containerConfig.ContainerName != "" {
 		arguments = append(arguments, "--name", containerConfig.ContainerName)
 	}
