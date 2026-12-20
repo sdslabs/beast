@@ -24,6 +24,12 @@ import (
 func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*cache.Instance, error) {
 	log.Infof("Spawning instance of challenge %s for user %s", challengeName, userID)
 
+	reservation, err := cache.ReserveSpawn(userID)
+	if err != nil {
+		return nil, err
+	}
+	defer reservation.Release()
+
 	existingInstance, err := cache.GetUserInstance(userID, challengeName)
 	if err == nil && existingInstance != nil {
 		return existingInstance, fmt.Errorf("user already has an active instance of this challenge")
@@ -31,7 +37,7 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 
 	instanceCount, err := cache.CountUserInstances(userID)
 	if err != nil {
-		log.Warnf("Failed to count user instances: %v", err)
+		return nil, fmt.Errorf("count user instances: %w", err)
 	} else if instanceCount >= cfg.Cfg.InstanceConfig.MaxInstancesPerUser {
 		return nil, fmt.Errorf("maximum instances limit reached (%d)", cfg.Cfg.InstanceConfig.MaxInstancesPerUser)
 	}
@@ -201,7 +207,7 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 		ServerDeployed: serverDeployed,
 	}
 
-	err = cache.SaveInstance(instance, ttl)
+	err = reservation.Publish(instance, ttl)
 	if err != nil {
 		if err := killInstanceContainer(containerID, deploymentType, instanceID, challengeName, serverDeployed); err != nil {
 			return nil, fmt.Errorf("failed to kill instance container: %w", err)
