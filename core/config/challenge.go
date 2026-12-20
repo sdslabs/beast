@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/pkg/cr"
@@ -122,12 +124,10 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 		if config.Metadata.Instanced {
 			return errors.New("static challenges cannot be instanced")
 		}
-		log.Debugf("Challenge provided is a static challenge.")
-		if config.Env.StaticContentDir == "" {
-			config.Env.StaticContentDir = core.PUBLIC
-		}
-		if err := validateChallengeDir(challdir, config.Env.StaticContentDir, "static_dir"); err != nil {
-			return err
+		if config.Env.StaticContentDir != "" {
+			if err := validateChallengeDir(challdir, config.Env.StaticContentDir, "static_dir"); err != nil {
+				return err
+			}
 		}
 		return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
 	}
@@ -253,13 +253,16 @@ func (config *ChallengeMetadata) ValidateAssets(challengeDir, staticContentDir s
 		return nil
 	}
 	if staticContentDir == "" {
-		staticContentDir = core.PUBLIC
+		staticContentDir = "."
 	}
 	staticRoot, err := utils.ResolvePathWithin(challengeDir, staticContentDir)
 	if err != nil {
 		return fmt.Errorf("invalid static asset root: %w", err)
 	}
 	for _, asset := range config.Assets {
+		if !fs.ValidPath(asset) || asset == "." || strings.Contains(asset, core.DELIMITER) || strings.Contains(asset, `\`) {
+			return fmt.Errorf("invalid asset path %q: non-canonical or escapes root", asset)
+		}
 		assetPath, err := utils.ResolvePathWithin(staticRoot, asset)
 		if err != nil {
 			return fmt.Errorf("invalid challenge asset %q: %w", asset, err)

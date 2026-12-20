@@ -344,18 +344,6 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 }
 
 // Provides the Static Content Folder Name from the config
-func GetStaticContentDir(configFile, contextDir string) (string, error) {
-	config, err := cfg.LoadChallengeConfig(configFile)
-	if err != nil {
-		return "", fmt.Errorf("error while decoding file : %s", configFile)
-	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-	return filepath.Join(contextDir, relativeStaticContentDir), nil
-}
-
 // Takes and save the data to transaction table
 func LogTransaction(identifier string, action string, authorization string) error {
 	log.Debugf("Logging transaction for %s on %s", action, identifier)
@@ -387,40 +375,6 @@ func LogTransaction(identifier string, action string, authorization string) erro
 }
 
 // Copies the Static content to the staging/static/folder
-func CopyToStaticContent(challengeName, staticContentDir string) error {
-	dirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-	if _, err := os.Lstat(dirPath); err == nil {
-		if err := utils.RemoveDirRecursively(dirPath); err != nil {
-			return fmt.Errorf("clear static content: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect static content destination: %w", err)
-	}
-
-	err := utils.ValidateDirExists(staticContentDir)
-	if err != nil {
-		log.Warnf("%s : There is no static directory inside challenge, skipping copy.", challengeName)
-		return nil
-	}
-
-	if err := utils.CopyDirectory(staticContentDir, dirPath); err != nil {
-		return err
-	}
-	return filepath.WalkDir(dirPath, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("static asset is a symbolic link: %s", path)
-		}
-		mode := os.FileMode(0644)
-		if entry.IsDir() {
-			mode = 0755
-		}
-		return os.Chmod(path, mode)
-	})
-}
-
 func GetAvailableChallenges() ([]string, error) {
 	var challsNameList []string
 

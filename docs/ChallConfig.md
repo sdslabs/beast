@@ -48,7 +48,7 @@ text = "A bounded hint"
 points = 50
 ```
 
-`flag` may be empty only when `dynamicFlag = true`. `maxAttemptLimit = 0` means unlimited attempts. Point ranges must be internally consistent. Prerequisites must be valid challenge names, links must be HTTP(S), and each asset must exist beneath `static_dir` (default `public`).
+`flag` may be empty only when `dynamicFlag = true`. `maxAttemptLimit = 0` means unlimited attempts. Point ranges must be internally consistent. Prerequisites must be valid challenge names, links must be HTTP(S), and each asset must exist beneath `static_dir` (default challenge root).
 
 Instanced challenges create per-user runtime instances. Expiration falls back to the global instance default when omitted; extensions and per-user counts are capped globally.
 
@@ -76,7 +76,7 @@ Rules:
 - Environment `value` is a path to a file inside the challenge, not a literal secret. Beast reads the file and injects its content.
 - `docker_context` names a Dockerfile inside the challenge. Custom Dockerfiles are trusted build code.
 
-Static challenges need only `static_dir`; no port or runtime command is required.
+Static challenges need no runtime. Only files named in `assets` are published. Set `static_dir` to use a separate asset directory excluded from the image build context.
 
 ## Compose environments
 

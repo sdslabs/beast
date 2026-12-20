@@ -59,24 +59,17 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 		}
 	}
 
-	log.Debug("Copying Content to Static Folder")
-
-	staticContentDir, err := GetStaticContentDir(challengeConfig, contextDir)
-	if err != nil {
+	if err := stageAssets(contextDir, stagingDir, config.Challenge); err != nil {
 		return err
 	}
-
-	err = CopyToStaticContent(challengeName, staticContentDir)
-	if err != nil {
-		return err
-	}
-
-	log.Debug("Starting to build Tar file for the challenge to stage")
-
-	// Both runtime definitions already exist under their configured archive paths.
-	err = utils.Tar(contextDir, stagingDir, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
-	if err != nil {
-		return err
+	if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		skip := []string{filepath.Join(contextDir, core.HIDDEN)}
+		if dir := config.Challenge.Env.StaticContentDir; dir != "" {
+			skip = append(skip, filepath.Join(contextDir, dir))
+		}
+		if err := utils.Tar(contextDir, stagingDir, skip); err != nil {
+			return err
+		}
 	}
 
 	log.Debugf("Copying challenge config to staging directory")
@@ -290,20 +283,6 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 		return nil
 	}
 
-	staticMount := make(map[string]string)
-	var staticMountDir string
-	if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-		staticMountDir = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, config.Challenge.Metadata.Name, core.BEAST_STATIC_FOLDER)
-	} else {
-		staticMountDir = filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, config.Challenge.Metadata.Name, core.BEAST_STATIC_FOLDER)
-	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-	staticMount[staticMountDir] = filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, relativeStaticContentDir)
-	log.Debugf("Static mount config for deploy : %s", staticMount)
-
 	var containerEnv []string
 	var containerNetwork string
 
@@ -334,7 +313,6 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 	// Non instanced non compose challenges are managed by the containerID
 	containerConfig := cr.CreateContainerConfig{
 		PortMapping:      portMapping,
-		MountsMap:        staticMount,
 		ImageId:          challenge.ImageId,
 		ContainerName:    utils.ProjectNameNotInstanced(config.Challenge.Metadata.Name),
 		ContainerEnv:     containerEnv,
@@ -466,15 +444,13 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		return fmt.Errorf("DB ERROR: %s : %s", challengeName, err)
 	}
 
-	// Check if the challenge type is static, if it is traditional deploy pipeline would not
-	// follow, rather we would follow a static challenge deploy pipeline.
 	if config.Challenge.Metadata.Type == core.STATIC_CHALLENGE_TYPE_NAME {
 		if !skipStage {
-			// Deploy pipeline for static challenge will follow.
-			log.Infof("Deploy static challenge request.")
-			DeployStaticChallenge(&config, &challenge, challengeDir)
+			if err := stageChallenge(challengeDir, &config); err != nil {
+				return err
+			}
 		}
-		return nil
+		return database.UpdateChallenge(&challenge, map[string]any{"status": core.DEPLOY_STATUS["deployed"]})
 	}
 
 	// Look into the database to check if the deploy is already in progress

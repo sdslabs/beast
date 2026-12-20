@@ -6,6 +6,7 @@ email = "contact+fristonio@sdslabs.co.in"
 name = "static-chall"
 flag = "BACKDOOR{SAMPLE_FLAG}"
 type = "static"
+assets = ["index.html"]
 points=150
 maxPoints = 150
 minPoints = 50
