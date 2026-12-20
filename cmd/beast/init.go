@@ -73,6 +73,7 @@ func beastRedisACLRules(password string) []string {
 		"~beast:*", "&__keyevent@*__:expired",
 		"+ping", "+select", "+client|setinfo",
 		"+get", "+set", "+del", "+expire", "+ttl", "+scan",
+		"+incr", "+pexpire",
 		"+sadd", "+srem", "+smembers", "+sismember",
 		"+lpush", "+rpop", "+llen",
 		"+eval", "+multi", "+exec", "+discard", "+watch", "+unwatch",
