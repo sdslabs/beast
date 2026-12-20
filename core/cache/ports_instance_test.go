@@ -230,6 +230,51 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 	}
 }
 
+func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
+	defer setupRedisIntegrationTest(t)()
+	if os.Getenv("BEAST_TEST_REDIS_FLUSH") != "1" {
+		t.Skip("requires isolated deletion queue")
+	}
+	old := Instance{InstanceID: "old", UserID: "u", ChallengeName: "c", ExpiresAt: time.Now().Add(time.Minute)}
+	if err := SaveInstance(&old, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExtendInstance(old.InstanceID, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueInstanceForDeletion(old.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := GetDeletionQueueLength(); err != nil || n != 0 {
+		t.Fatalf("queued extended lease: %d, %v", n, err)
+	}
+	if err := Cache.Del(context.Background(), utils.InstanceExpiryToKey(old.InstanceID), utils.UserChallengeToKey("u", "c")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.InstanceID = "new"
+	if err := SaveInstance(&next, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := QueueInstanceForDeletion(old.InstanceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := GetDeletionQueueLength(); err != nil || n != 1 {
+		t.Fatalf("duplicate expiry events: %d, %v", n, err)
+	}
+	if err := ExtendInstance(old.InstanceID, time.Minute); err == nil {
+		t.Fatal("revived expired lease")
+	}
+	if err := DeleteInstance(old.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := GetUserInstance("u", "c"); err != nil || got.InstanceID != "new" {
+		t.Fatalf("replacement mapping lost: %v, %v", got, err)
+	}
+}
+
 func TestRedisExpiryMarkerSubscription(t *testing.T) {
 	cleanup := setupRedisIntegrationTest(t)
 	defer cleanup()
