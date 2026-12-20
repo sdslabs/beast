@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/filters"
@@ -117,13 +115,11 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 func BuildImagesFromCompose(challengeName, challengeTag, stagedPath, ComposeFile string, noCache bool) (*bytes.Buffer, error) {
 	extractPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, challengeName)
 
-	if err := os.MkdirAll(extractPath, 0755); err != nil {
-		return nil, fmt.Errorf("error while creating extract directory %s: %v", extractPath, err)
+	if err := os.RemoveAll(extractPath); err != nil {
+		return nil, fmt.Errorf("clear previous build context: %w", err)
 	}
-
-	extractCmd := exec.Command("tar", "-xf", stagedPath, "-C", extractPath)
-	if out, err := extractCmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("error while extracting tar file %s to %s: %v (%s)", stagedPath, extractPath, err, strings.TrimSpace(string(out)))
+	if err := utils.ExtractTarGzip(stagedPath, extractPath); err != nil {
+		return nil, fmt.Errorf("extract Compose context: %w", err)
 	}
 
 	cmdArgs := []string{"compose"}
