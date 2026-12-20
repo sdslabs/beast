@@ -3,6 +3,7 @@ package cr
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -100,15 +101,26 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 	defer imageBuildResp.Body.Close()
 
 	buf := new(bytes.Buffer)
-	buf.ReadFrom(imageBuildResp.Body)
+	const limit = 4 << 20
+	if n, err := io.Copy(buf, io.LimitReader(imageBuildResp.Body, limit+1)); err != nil {
+		return buf, "", fmt.Errorf("read Docker build output: %w", err)
+	} else if n > limit {
+		return buf, "", fmt.Errorf("Docker build output exceeds 4 MiB")
+	}
+	if err := checkBuildStream(buf.Bytes()); err != nil {
+		return buf, "", fmt.Errorf("image build failed: %w", err)
+	}
 
 	images, err := SearchImageByFilter(map[string]string{"reference": fmt.Sprintf("%s:latest", challengeTag)})
+	if err != nil {
+		return buf, "", fmt.Errorf("find built image: %w", err)
+	}
 	if len(images) > 0 {
 		id, err := NormalizeImageID(images[0].ID)
 		return buf, id, err
 	}
 
-	return buf, "", err
+	return buf, "", fmt.Errorf("Docker build produced no image for %s", challengeTag)
 }
 
 // TODO: find a better way to build images from docker-compose instead of cmd running
