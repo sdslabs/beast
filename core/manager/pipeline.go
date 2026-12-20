@@ -488,9 +488,19 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 
 	if !skipStage {
 		err = config.ValidateRequiredFields(challengeDir)
-		if err != nil {
-			return fmt.Errorf("an error occured while validating the config file : %s, cannot continue with pipeline", err)
+	} else if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		// The original TOML does not contain derived ports or resource defaults.
+		env := &config.Challenge.Env
+		if err = config.Resources.ValidateRequiredFields(); err == nil {
+			if env.DockerCompose != "" {
+				err = env.LoadStagedComposePorts(challengeDir)
+			} else {
+				err = env.ExtractPorts()
+			}
 		}
+	}
+	if err != nil {
+		return fmt.Errorf("validate challenge %s: %w", challengeName, err)
 	}
 
 	// Validate challenge directory name with the name of the challenge
@@ -602,7 +612,7 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		}
 
 	} else {
-		if challenge.ImageId == "" {
+		if config.Challenge.Env.DockerCompose == "" && !coreUtils.IsImageIdValid(challenge.ImageId) {
 			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
 			return fmt.Errorf("COMMIT ERROR: Cannot skip commit step, no Image ID found for challenge.")
 		}
@@ -610,9 +620,7 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	}
 
 	if challenge.Instanced {
-		database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
-		log.Infof("Challenge %s is instanced, skipping deploy stage", challengeName)
-		return nil
+		return database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
 	}
 
 	database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deploying"]})
