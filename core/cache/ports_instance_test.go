@@ -214,16 +214,18 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		t.Fatalf("queueing deletion should keep durable metadata readable: %v", err)
 	}
 
-	queued, err := PopInstanceForDeletion()
-	if err != nil {
-		t.Fatalf("pop queued instance: %v", err)
-	}
-	if queued == nil || queued.InstanceID != instanceID {
-		t.Fatalf("expected queued instance %s, got %#v", instanceID, queued)
+	for i := 0; i < 2; i++ {
+		queued, err := PendingInstanceDeletions()
+		if err != nil || len(queued) != 1 || queued[0] != instanceID {
+			t.Fatalf("expected pending instance %s until acknowledged, got %#v: %v", instanceID, queued, err)
+		}
 	}
 
 	if err := DeleteInstanceMetadata(instanceID); err != nil {
 		t.Fatalf("delete instance metadata: %v", err)
+	}
+	if n, err := GetDeletionQueueLength(); err != nil || n != 0 {
+		t.Fatalf("acknowledgement left pending work: %d, %v", n, err)
 	}
 	if _, err := GetInstance(instanceID); err == nil {
 		t.Fatalf("expected instance metadata to be deleted after successful cleanup")

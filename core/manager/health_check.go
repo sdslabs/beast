@@ -281,31 +281,24 @@ func ProcessInstanceDeletionQueue() {
 	defer instanceDeletionMutex.Unlock()
 	log.Debug("Processing instance deletion queue")
 
-	for i := 0; i < 10; i++ {
-		instance, err := cache.PopInstanceForDeletion()
+	ids, err := cache.PendingInstanceDeletions()
+	if err != nil {
+		log.Warnf("Read pending instance deletions: %v", err)
+		return
+	}
+	for _, id := range ids {
+		instance, err := cache.GetInstance(id)
 		if err != nil {
-			log.Warnf("Error popping from deletion queue: %v", err)
-			return
-		}
-
-		if instance == nil {
-			return
+			log.Warnf("Read pending instance %s: %v", id, err)
+			continue
 		}
 
 		log.Infof("Processing deletion for instance %s (challenge: %s, container: %s, server: %s)",
 			instance.InstanceID, instance.ChallengeName, instance.ContainerID, instance.ServerDeployed)
 
-		if _, err := cache.GetInstance(instance.InstanceID); err != nil {
-			log.Debugf("Skipping stale deletion queue item for instance %s: %v", instance.InstanceID, err)
-			continue
-		}
-
 		err = killInstanceContainer(instance.ContainerID, instance.DeploymentType, instance.InstanceID, instance.ChallengeName, instance.ServerDeployed)
 		if err != nil {
 			log.Warnf("Failed to kill container for instance %s: %v", instance.InstanceID, err)
-			if restoreErr := cache.RestoreQueuedInstance(instance); restoreErr != nil {
-				log.Warnf("Failed to restore metadata for instance %s after cleanup failure: %v", instance.InstanceID, restoreErr)
-			}
 			continue
 		}
 
@@ -313,19 +306,11 @@ func ProcessInstanceDeletionQueue() {
 
 		if err := cache.FreeContainerPortsOnHost(instance.ServerDeployed, instance.PortOwnerID()); err != nil {
 			log.Warnf("Failed to free ports for instance %s: %v", instance.InstanceID, err)
-			if restoreErr := cache.RestoreQueuedInstance(instance); restoreErr != nil {
-				log.Warnf("Failed to restore metadata for instance %s after port cleanup failure: %v", instance.InstanceID, restoreErr)
-			}
 			continue
 		}
 		if err := cache.DeleteInstanceMetadata(instance.InstanceID); err != nil {
 			log.Warnf("Failed to delete metadata for instance %s: %v", instance.InstanceID, err)
 		}
-	}
-
-	queueLen, _ := cache.GetDeletionQueueLength()
-	if queueLen > 0 {
-		log.Debugf("Deletion queue still has %d items, will process in next cycle", queueLen)
 	}
 }
 
