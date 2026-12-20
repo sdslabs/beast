@@ -380,6 +380,13 @@ func (config *ChallengeEnv) ExtractPorts() error {
 		if len(config.Ports) > int(core.MAX_PORT_PER_CHALL) {
 			return fmt.Errorf("max ports allowed for challenge : %d given : %d", core.MAX_PORT_PER_CHALL, len(config.Ports))
 		}
+		seen := make(map[uint32]bool)
+		for _, port := range config.Ports {
+			if port == 0 || port > 65535 || seen[port] {
+				return fmt.Errorf("invalid or duplicate container port %d", port)
+			}
+			seen[port] = true
+		}
 	}
 
 	return nil
@@ -395,6 +402,9 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 			return errors.New("some port is required to be specified by the challenge")
 		}
 
+		if len(portVariables) > int(core.MAX_PORT_PER_CHALL) {
+			return fmt.Errorf("too many Compose ports: %d", len(portVariables))
+		}
 		config.PortVariables = portVariables
 	}
 
