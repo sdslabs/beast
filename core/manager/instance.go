@@ -736,7 +736,7 @@ func deployInstanceFromCompose(instanceID, challengeName string, config *cfg.Bea
 		}
 	} else {
 		server := cfg.Cfg.AvailableServers[serverDeployed]
-		containerId, err = remoteManager.DeployContainerFromComposeRemote(challengeName, projectName, stagingDir, config.Challenge.Env.DockerCompose, server, ports)
+		containerId, err = remoteManager.DeployContainerFromComposeRemote(challengeName, projectName, config.Challenge.Env.DockerCompose, server, ports)
 		if err != nil {
 			return "", "", fmt.Errorf("failed to deploy compose on remote: %w", err)
 		}

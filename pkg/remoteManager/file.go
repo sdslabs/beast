@@ -110,13 +110,21 @@ func BuildImageFromTarContextRemote(challengeName string, imageTag string, stage
 	return []byte(output), id, err
 }
 
-func BuildImagesFromComposeRemote(challengeName, imageTag, stagedDir string, server config.AvailableServer, noCache bool) ([]byte, error) {
-	remoteExtractPath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, challengeName)
-	_, err := RunCommandOnServer(server, fmt.Sprintf("mkdir -p %s && tar -xf %s -C %s", remoteExtractPath, stagedDir, remoteExtractPath))
+func workerStage(name string) string {
+	return filepath.Join(strings.TrimPrefix(core.BEAST_REMOTE_GLOBAL_DIR, "~/"), core.BEAST_STAGING_DIR, name)
+}
+
+func BuildImagesFromComposeRemote(challengeName, composeFile string, server config.AvailableServer, noCache bool) ([]byte, error) {
+	if err := utils.ValidateChallengeName(challengeName); err != nil {
+		return nil, err
+	}
+	remoteExtractPath := filepath.Join(workerStage(challengeName), challengeName)
+	archive := filepath.Join(workerStage(challengeName), challengeName+".tar.gz")
+	_, err := RunCommandOnServer(server, fmt.Sprintf("rm -rf -- '%[1]s' && mkdir -p '%[1]s' && tar --no-same-owner --no-same-permissions -xf '%[2]s' -C '%[1]s'", remoteExtractPath, archive))
 	if err != nil {
 		return []byte{}, fmt.Errorf("failed to extract tar: %s", err)
 	}
-	cmdBase := "docker compose build"
+	cmdBase := "docker compose -f " + shellQuote(composeFile) + " build"
 	if noCache {
 		cmdBase += " --no-cache"
 	}

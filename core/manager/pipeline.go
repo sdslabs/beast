@@ -169,8 +169,7 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
 			logBytes, buildErr = remoteManager.BuildImagesFromComposeRemote(
 				challengeName,
-				challengeTag,
-				stagedPath,
+				config.Challenge.Env.DockerCompose,
 				server,
 				noCache,
 			)
@@ -278,7 +277,7 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			primaryContainerId, err = cr.DeployContainerFromCompose(challengeName, composeProjectName, stagingDir, composeFileName, ports)
 		} else {
 			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
-			primaryContainerId, err = remoteManager.DeployContainerFromComposeRemote(challengeName, composeProjectName, stagingDir, composeFileName, server, ports)
+			primaryContainerId, err = remoteManager.DeployContainerFromComposeRemote(challengeName, composeProjectName, composeFileName, server, ports)
 		}
 
 		if err != nil {
@@ -591,7 +590,10 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 			return fmt.Errorf("STAGING ERROR: %s : %s", challengeName, err)
 		}
 		if !cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-			remoteManager.StageChallRemote(cfg.Cfg.AvailableServers[challenge.ServerDeployed], challenge)
+			if err := remoteManager.StageChallRemote(cfg.Cfg.AvailableServers[challenge.ServerDeployed], challenge); err != nil {
+				database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
+				return fmt.Errorf("stage challenge on %s: %w", challenge.ServerDeployed, err)
+			}
 		}
 	} else {
 		log.Debugf("Checking if challenge already staged")

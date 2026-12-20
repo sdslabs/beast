@@ -232,11 +232,11 @@ func CommitContainerRemote(containerID string, server config.AvailableServer) (s
 	return cr.NormalizeImageID(output)
 }
 
-func DeployContainerFromComposeRemote(challengeName string, projectName string, stagedDir string, composeFileName string, server config.AvailableServer, ports map[string]uint32) (string, error) {
-	extractDir := filepath.Join(stagedDir, challengeName)
+func DeployContainerFromComposeRemote(challengeName string, projectName string, composeFileName string, server config.AvailableServer, ports map[string]uint32) (string, error) {
+	extractDir := filepath.Join(workerStage(challengeName), challengeName)
 	composeFile := filepath.Join(extractDir, composeFileName)
 
-	upCommand := fmt.Sprintf("%s docker compose -f %s -p %s up -d", utils.PortMappingToEnvironmentVariable(ports), composeFile, projectName)
+	upCommand := fmt.Sprintf("%s docker compose -f %s -p %s up -d", utils.PortMappingToEnvironmentVariable(ports), shellQuote(composeFile), projectName)
 	log.Debugf("Deploying challenge %s using docker compose remotely with project %s and file %s", challengeName, projectName, composeFileName)
 	upOutput, err := RunCommandOnServer(server, upCommand)
 	if err != nil {
