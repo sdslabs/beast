@@ -89,9 +89,6 @@ func Init() error {
 			return fmt.Errorf("initialize database: %w", err)
 		}
 	}
-	if err := Db.SetupJoinTable(&Challenge{}, "Users", &UserChallenges{}); err != nil {
-		return fmt.Errorf("configure user challenge relation: %w", err)
-	}
 	if err := Db.SetupJoinTable(&User{}, "Challenges", &ChallengeMaintainer{}); err != nil {
 		return fmt.Errorf("configure user maintainer relation: %w", err)
 	}
@@ -118,9 +115,6 @@ func Init() error {
 	}
 	if err := MigrateChallengeIdentifiers(); err != nil {
 		return fmt.Errorf("migrate challenge identifiers: %w", err)
-	}
-	if err := MigrateChallengeMaintainers(); err != nil {
-		return fmt.Errorf("migrate challenge maintainers: %w", err)
 	}
 	if err := ClearLegacyOTPSecrets(); err != nil {
 		return fmt.Errorf("clear legacy OTP secrets: %w", err)

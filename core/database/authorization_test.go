@@ -63,7 +63,7 @@ func TestUserQueriesAndCreationFailClosed(t *testing.T) {
 	}
 }
 
-func TestMigrateChallengeMaintainersPreservesManagers(t *testing.T) {
+func TestRestartDoesNotGrantManagementToSubmitters(t *testing.T) {
 	cleanup := setupSubmissionTestDB(t)
 	defer cleanup()
 
@@ -76,20 +76,20 @@ func TestMigrateChallengeMaintainersPreservesManagers(t *testing.T) {
 		t.Fatal(err)
 	}
 	challenge := createSubmissionTestChallenge(t, "managed-challenge", 0, false)
-	if err := Db.Model(&challenge).Update("author_id", author.ID).Error; err != nil {
+	if err := SetChallengeRelations(&challenge, nil, []*User{&author}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Db.Create(&UserChallenges{UserID: maintainer.ID, ChallengeID: challenge.ID}).Error; err != nil {
 		t.Fatal(err)
 	}
 
-	if err := MigrateChallengeMaintainers(); err != nil {
+	if err := Init(); err != nil {
 		t.Fatal(err)
 	}
-	for _, userID := range []uint{author.ID, maintainer.ID} {
+	for userID, want := range map[uint]bool{author.ID: true, maintainer.ID: false} {
 		allowed, err := IsChallengeMaintainer(userID, challenge.ID)
-		if err != nil || !allowed {
-			t.Fatalf("manager %d was not migrated: allowed=%t err=%v", userID, allowed, err)
+		if err != nil || allowed != want {
+			t.Fatalf("user %d: allowed=%t, want %t, err=%v", userID, allowed, want, err)
 		}
 	}
 }
