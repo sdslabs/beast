@@ -156,13 +156,16 @@ func EnableKeyspaceExpiryNotifications() error {
 	return Cache.Do(ctx, "CONFIG", "SET", "notify-keyspace-events", next).Err()
 }
 
+func ExpiryChannel(db uint32) string {
+	return fmt.Sprintf("__keyevent@%d__:expired", db)
+}
+
 func SubscribeExpiredInstanceMarkers(ctx context.Context, handler func(instanceID string)) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")
 	}
 
-	pattern := fmt.Sprintf("__keyevent@%d__:expired", cacheConfig.DB)
-	pubsub := Cache.PSubscribe(ctx, pattern)
+	pubsub := Cache.PSubscribe(ctx, ExpiryChannel(cacheConfig.DB))
 	defer pubsub.Close()
 
 	if _, err := pubsub.Receive(ctx); err != nil {

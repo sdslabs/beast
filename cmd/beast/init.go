@@ -67,10 +67,10 @@ func checkDockerDaemon() error {
 	return nil
 }
 
-func beastRedisACLRules(password string) []string {
+func beastRedisACLRules(password string, db uint32) []string {
 	return []string{
 		"reset", "on", ">" + password,
-		"~beast:*", "&__keyevent@*__:expired",
+		"~beast:*", "&" + coreCache.ExpiryChannel(db),
 		"+ping", "+select", "+client|setinfo",
 		"+get", "+set", "+del", "+expire", "+ttl", "+scan",
 		"+incr", "+pexpire",
@@ -99,7 +99,7 @@ func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig
 		}
 	}
 
-	rules := beastRedisACLRules(configuration.Password)
+	rules := beastRedisACLRules(configuration.Password, configuration.Db)
 	_, err = cache.ACLSetUser(ctx, configuration.User, rules...).Result()
 	if err != nil {
 		return err

@@ -6,7 +6,10 @@ import (
 )
 
 func TestBeastRedisACLRulesUseExplicitCommands(t *testing.T) {
-	rules := beastRedisACLRules("secret")
+	rules := beastRedisACLRules("secret", 3)
+	if !slices.Contains(rules, "&__keyevent@3__:expired") {
+		t.Fatal("PSUBSCRIBE requires the exact expiry pattern for the selected database")
+	}
 	if !slices.Contains(rules, "reset") || !slices.Contains(rules, "~beast:*") {
 		t.Fatalf("ACL rules do not reset and constrain key access: %v", rules)
 	}
