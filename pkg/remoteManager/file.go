@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
@@ -107,10 +106,8 @@ func BuildImageFromTarContextRemote(challengeName string, imageTag string, stage
 	if err != nil {
 		return []byte(output), "", fmt.Errorf("retrieve Docker image ID: %w", err)
 	}
-	if imageID == "" {
-		return []byte{}, "", fmt.Errorf("failed to retrieve Docker image ID")
-	}
-	return []byte(output), strings.TrimSpace(imageID), nil
+	id, err := cr.NormalizeImageID(imageID)
+	return []byte(output), id, err
 }
 
 func BuildImagesFromComposeRemote(challengeName, imageTag, stagedDir string, server config.AvailableServer, noCache bool) ([]byte, error) {

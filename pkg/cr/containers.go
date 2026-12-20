@@ -364,7 +364,7 @@ func CommitContainer(containerId string) (string, error) {
 		return "", err
 	}
 
-	return commitResp.ID, nil
+	return NormalizeImageID(commitResp.ID)
 }
 
 func DeployContainerFromCompose(challengeName string, projectName string, stagedPath string, composeFileName string, ports map[string]uint32) (string, error) {

@@ -187,8 +187,8 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 		return buf, "", fmt.Errorf("find built image: %w", err)
 	}
 	if len(images) > 0 {
-		log.Infof("Image ID for the image built is : %s", images[0].ID[7:])
-		return buf, images[0].ID[7:], nil
+		id, err := NormalizeImageID(images[0].ID)
+		return buf, id, err
 	}
 
 	return buf, "", fmt.Errorf("Docker build completed without producing image %s:latest", challengeTag)
