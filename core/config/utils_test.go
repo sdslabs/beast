@@ -22,22 +22,6 @@ func TestLoadChallengeConfigRejectsUnknownKeys(t *testing.T) {
 	}
 }
 
-func TestLoadChallengeConfigAcceptsKnownKeys(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "beast.toml")
-	data := []byte("[author]\nemail = \"author@example.com\"\n")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	config, err := LoadChallengeConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config.Author.Email != "author@example.com" {
-		t.Fatalf("unexpected author email %q", config.Author.Email)
-	}
-}
-
 func TestChallengeEnvRejectsEscapingPaths(t *testing.T) {
 	parent := t.TempDir()
 	challengeDir := filepath.Join(parent, "challenge")
@@ -197,23 +181,6 @@ func TestNotificationWebhookValidation(t *testing.T) {
 		if err := webhook.Validate(); err == nil {
 			t.Fatalf("expected invalid webhook to fail: %+v", webhook)
 		}
-	}
-}
-
-func TestExampleChallengeConfigsHaveNoUnknownKeys(t *testing.T) {
-	paths, err := filepath.Glob(filepath.Join("..", "..", "_examples", "*", "beast.toml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) == 0 {
-		t.Fatal("no example challenge configs found")
-	}
-	for _, path := range paths {
-		t.Run(filepath.Base(filepath.Dir(path)), func(t *testing.T) {
-			if _, err := LoadChallengeConfig(path); err != nil {
-				t.Fatal(err)
-			}
-		})
 	}
 }
 

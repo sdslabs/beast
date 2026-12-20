@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -18,20 +17,13 @@ func TestMaintainedExamplesValidate(t *testing.T) {
 	defer func() { Cfg = previous }()
 
 	examplesRoot := filepath.Join("..", "..", "_examples")
-	entries, err := os.ReadDir(examplesRoot)
-	if err != nil {
-		t.Fatal(err)
+	paths, err := filepath.Glob(filepath.Join(examplesRoot, "*", "beast.toml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("find example challenges: %v (%d found)", err, len(paths))
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		challengeDir := filepath.Join(examplesRoot, entry.Name())
-		configPath := filepath.Join(challengeDir, "beast.toml")
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			continue
-		}
-		t.Run(entry.Name(), func(t *testing.T) {
+	for _, configPath := range paths {
+		challengeDir := filepath.Dir(configPath)
+		t.Run(filepath.Base(challengeDir), func(t *testing.T) {
 			configuration, err := LoadChallengeConfig(configPath)
 			if err != nil {
 				t.Fatal(err)
