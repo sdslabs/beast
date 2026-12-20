@@ -181,6 +181,9 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 	if err := ctx.Err(); err != nil {
 		return buf, "", fmt.Errorf("image build deadline: %w", err)
 	}
+	if err := checkBuildStream(buf.Bytes()); err != nil {
+		return buf, "", fmt.Errorf("image build failed: %w", err)
+	}
 
 	images, err := SearchImageByFilter(map[string]string{"reference": fmt.Sprintf("%s:latest", challengeTag)})
 	if err != nil {
