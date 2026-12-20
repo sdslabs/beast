@@ -198,8 +198,8 @@ func CommitContainerRemote(containerID string, server config.AvailableServer) (s
 	return cr.NormalizeImageID(output)
 }
 
-func DeployContainerFromComposeRemote(challengeName string, projectName string, stagedDir string, composeFileName string, server config.AvailableServer, ports map[string]uint32) (string, error) {
-	extractDir := filepath.Join(stagedDir, challengeName)
+func DeployContainerFromComposeRemote(challengeName string, projectName string, composeFileName string, server config.AvailableServer, ports map[string]uint32) (string, error) {
+	extractDir := filepath.Join(workerStage(challengeName), challengeName)
 	composeFile := filepath.Join(extractDir, composeFileName)
 
 	environment := make(map[string]string, len(ports))

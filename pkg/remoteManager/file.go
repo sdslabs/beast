@@ -110,16 +110,27 @@ func BuildImageFromTarContextRemote(challengeName string, imageTag string, stage
 	return []byte(output), id, err
 }
 
-func BuildImagesFromComposeRemote(challengeName, imageTag, stagedDir string, server config.AvailableServer, noCache bool) ([]byte, error) {
-	remoteExtractPath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, challengeName)
-	_, err := RunArgsOnServer(server, "mkdir", "-p", remoteExtractPath)
+func workerStage(name string) string {
+	return filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, name)
+}
+
+func BuildImagesFromComposeRemote(challengeName, composeFile string, server config.AvailableServer, noCache bool) ([]byte, error) {
+	if !config.IsValidChallengeName(challengeName) {
+		return nil, fmt.Errorf("invalid Compose challenge name %q", challengeName)
+	}
+	remoteExtractPath := filepath.Join(workerStage(challengeName), challengeName)
+	archive := filepath.Join(workerStage(challengeName), challengeName+".tar.gz")
+	_, err := RunArgsOnServer(server, "rm", "-rf", "--", remoteExtractPath)
 	if err == nil {
-		_, err = RunArgsOnServer(server, "tar", "-xf", stagedDir, "-C", remoteExtractPath)
+		_, err = RunArgsOnServer(server, "mkdir", "-p", remoteExtractPath)
+	}
+	if err == nil {
+		_, err = RunArgsOnServer(server, "tar", "--no-same-owner", "--no-same-permissions", "-xf", archive, "-C", remoteExtractPath)
 	}
 	if err != nil {
 		return []byte{}, fmt.Errorf("failed to extract tar: %s", err)
 	}
-	arguments := []string{"docker", "compose", "build"}
+	arguments := []string{"docker", "compose", "-f", composeFile, "build"}
 	if noCache {
 		arguments = append(arguments, "--no-cache")
 	}
