@@ -212,7 +212,7 @@ func BuildImagesFromCompose(challengeName, challengeTag, stagedPath, ComposeFile
 		return nil, fmt.Errorf("extract compose context: %w", err)
 	}
 
-	cmdArgs := []string{"compose", "build"}
+	cmdArgs := []string{"compose", "-f", ComposeFile, "build"}
 	if noCache {
 		cmdArgs = append(cmdArgs, "--no-cache")
 	}
