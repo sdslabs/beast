@@ -220,6 +220,8 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 }
 
 func KillInstance(instanceID string) error {
+	instanceDeletionMutex.Lock()
+	defer instanceDeletionMutex.Unlock()
 	log.Infof("Killing instance %s", instanceID)
 
 	instance, err := cache.GetInstance(instanceID)
@@ -229,7 +231,7 @@ func KillInstance(instanceID string) error {
 
 	err = killInstanceContainer(instance.ContainerID, instance.DeploymentType, instanceID, instance.ChallengeName, instance.ServerDeployed)
 	if err != nil {
-		log.Warnf("Error killing container for instance %s: %v", instanceID, err)
+		return fmt.Errorf("kill instance %s: %w", instanceID, err)
 	}
 
 	err = cache.FreeContainerPortsOnHost(instance.ServerDeployed, instance.PortOwnerID())

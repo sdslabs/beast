@@ -98,12 +98,18 @@ func StopAndRemoveContainerRemote(containerId string, server config.AvailableSer
 	}
 	stopCommand := fmt.Sprintf("docker stop %s", containerId)
 	if _, err := RunCommandOnServer(server, stopCommand); err != nil {
+		if strings.Contains(err.Error(), "No such container: "+containerId) {
+			return nil
+		}
 		return fmt.Errorf("failed to stop container on server %s : %w", server.Host, err)
 	}
 	log.Debugf("Stopped container with ID %s on %s", containerId, server.Host)
 
 	removeCommand := fmt.Sprintf("docker rm --force %s", containerId)
 	if _, err := RunCommandOnServer(server, removeCommand); err != nil {
+		if strings.Contains(err.Error(), "No such container: "+containerId) {
+			return nil
+		}
 		return fmt.Errorf("failed to remove container on server %s : %w", server.Host, err)
 	}
 	log.Printf("Removed container with ID %s on %s", containerId, server.Host)
