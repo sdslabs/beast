@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/errdefs"
 	"github.com/docker/go-connections/nat"
 	"github.com/sdslabs/beastv4/pkg/defaults"
 	utils "github.com/sdslabs/beastv4/utils"
@@ -146,6 +147,9 @@ func StopAndRemoveContainer(containerId string) error {
 
 	// Try to stop using default timeout we are using for beast
 	err = cli.ContainerStop(ctx, containerId, &defaults.DefaultDockerStopTimeout)
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -157,6 +161,9 @@ func StopAndRemoveContainer(containerId string) error {
 		RemoveLinks:   false,
 		Force:         true,
 	})
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
 
 	return err
 }
