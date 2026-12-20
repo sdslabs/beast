@@ -3,12 +3,12 @@ package api
 import (
 	"fmt"
 	"github.com/sdslabs/beastv4/core"
+	"strconv"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/sdslabs/beastv4/core/cache"
-	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
 	coreUtils "github.com/sdslabs/beastv4/core/utils"
@@ -250,16 +250,12 @@ func extendInstanceHandler(ctx *gin.Context) {
 
 	additionalSeconds := core.DEFAULT_MINIMUM_EXTEND_TIME
 	if seconds := ctx.PostForm("seconds"); seconds != "" {
-		var parsedSeconds int64
-		_, err := fmt.Sscanf(seconds, "%d", &parsedSeconds)
-		if err == nil && parsedSeconds > 0 {
-			additionalSeconds = parsedSeconds
+		parsedSeconds, err := strconv.ParseInt(seconds, 10, 64)
+		if err != nil || parsedSeconds <= 0 {
+			ctx.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "seconds must be a positive integer"})
+			return
 		}
-	}
-
-	maxExtension := config.Cfg.InstanceConfig.MaxExtension
-	if additionalSeconds > maxExtension {
-		additionalSeconds = maxExtension
+		additionalSeconds = parsedSeconds
 	}
 
 	err = manager.ExtendInstance(instance.InstanceID, additionalSeconds)
