@@ -40,7 +40,6 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	challengeConfig := filepath.Join(contextDir, core.CHALLENGE_CONFIG_FILE_NAME)
 	log.Debugf("Reading challenge config from : %s", challengeConfig)
 
-	additionalCtx := make(map[string]string)
 	if config.Challenge.Env.DockerCompose != "" {
 		// Validate against the complete source tree. The controller keeps only
 		// a copy of the definition when the build runs on a remote worker.
@@ -57,18 +56,6 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 		}
 		if err := os.WriteFile(portFile, data, 0600); err != nil {
 			return fmt.Errorf("stage Compose ports: %w", err)
-		}
-		additionalCtx["docker-compose.yml"] = filepath.Join(contextDir, config.Challenge.Env.DockerCompose)
-	} else {
-		additionalCtx["Dockerfile"] = filepath.Join(contextDir, config.Challenge.Env.DockerCtx)
-	}
-	for name, source := range additionalCtx {
-		target := filepath.Join(stagingDir, name)
-		if err := utils.RemoveFileIfExists(target); err != nil {
-			return err
-		}
-		if err := utils.CopyFile(source, target); err != nil {
-			return fmt.Errorf("stage %s: %w", name, err)
 		}
 	}
 
@@ -87,7 +74,7 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	log.Debug("Starting to build Tar file for the challenge to stage")
 
 	// Both runtime definitions already exist under their configured archive paths.
-	err = utils.Tar(contextDir, utils.Gzip, stagingDir, nil, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
+	err = utils.Tar(contextDir, stagingDir, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
 	if err != nil {
 		return err
 	}
