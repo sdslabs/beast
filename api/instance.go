@@ -18,7 +18,8 @@ type InstanceResponse struct {
 	InstanceID    string    `json:"instance_id"`
 	ChallengeName string    `json:"challenge_name"`
 	HostedAddress string    `json:"hosted_address"`
-	Port          uint32    `json:"port"`
+	Port          []uint32  `json:"port"`
+	DefaultPort   uint32    `json:"default_port"`
 	CreatedAt     time.Time `json:"created_at"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	TTLSeconds    int64     `json:"ttl_seconds"`
@@ -43,6 +44,7 @@ func instanceToResponse(instance *cache.Instance) InstanceResponse {
 		ChallengeName: instance.ChallengeName,
 		HostedAddress: instance.ServerDeployed,
 		Port:          instance.Port,
+		DefaultPort:   instance.DefaultPort,
 		CreatedAt:     instance.CreatedAt,
 		ExpiresAt:     instance.ExpiresAt,
 		TTLSeconds:    int64(ttl),

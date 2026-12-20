@@ -181,7 +181,8 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		ChallengeName:  "durable-instance",
 		ContainerID:    "container-" + instanceID,
 		PortOwner:      "owner-" + instanceID,
-		Port:           31337,
+		Port:           []uint32{31337, 31338},
+		DefaultPort:    31338,
 		UserID:         "user-1",
 		Username:       "user-1",
 		CreatedAt:      time.Now(),
@@ -195,8 +196,10 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 
-	if _, err := GetInstance(instanceID); err != nil {
+	if got, err := GetInstance(instanceID); err != nil {
 		t.Fatalf("durable instance metadata expired with marker: %v", err)
+	} else if len(got.Port) != 2 || got.Port[0] != 31337 || got.Port[1] != got.DefaultPort || got.DefaultPort != 31338 {
+		t.Fatalf("lost host port mapping: %+v", got)
 	}
 
 	expired, err := GetExpiredInstances()

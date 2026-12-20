@@ -83,6 +83,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	ttl := time.Duration(expirationSeconds) * time.Second
 
 	var port uint32
+	var hostPorts []uint32
 	var containerID string
 	var portOwner string
 	var deploymentType string
@@ -99,6 +100,9 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		}
 
 		port = ports[config.Challenge.Env.DefaultPortVar]
+		for _, name := range config.Challenge.Env.PortVariables {
+			hostPorts = append(hostPorts, ports[name])
+		}
 
 		containerID, err = deployInstanceFromCompose(instanceID, challengeName, &config, challengeStagingDir, serverDeployed, ports)
 		portOwner = utils.ComposeDockerProjectNameInstanced(challengeName, instanceID)
@@ -127,6 +131,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 			return nil, fmt.Errorf("failed to allocate instance ports: %s", err.Error())
 		}
 
+		hostPorts = ports
 		var found bool
 		found, port = utils.Uint32InIndexList(config.Challenge.Env.DefaultPort, config.Challenge.Env.Ports, ports)
 		if !found {
@@ -158,7 +163,8 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		ChallengeName:  challengeName,
 		ContainerID:    containerID,
 		PortOwner:      portOwner,
-		Port:           port,
+		Port:           hostPorts,
+		DefaultPort:    port,
 		UserID:         userID,
 		Username:       username,
 		CreatedAt:      now,
@@ -340,11 +346,6 @@ func allocateInstancePortsCompose(host string, env cfg.ChallengeEnv) (map[string
 func deployInstanceContainer(instanceID, challengeName string, imageID string, config *cfg.BeastChallengeConfig, serverDeployed string, ports []uint32) (string, error) {
 	// Instanced non compose challenges are managed by the container ID
 	containerName := utils.ComposeDockerProjectNameInstanced(challengeName, instanceID)
-
-	containerPort := config.Challenge.Env.DefaultPort
-	if containerPort == 0 {
-		containerPort = 8080
-	}
 
 	portMapping := make([]cr.PortMapping, len(ports))
 	for i, port := range ports {

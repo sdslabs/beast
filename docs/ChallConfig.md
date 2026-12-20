@@ -80,6 +80,7 @@ value = "secrets/flag"
 Rules:
 
 - One to three unique container ports in `1..65535` are allowed; `default_port` must be one of them.
+- Instance responses contain all allocated host ports in the `port` array, ordered by the configured container ports or, for Compose, alphabetically by variable name. The response's `default_port` is the host port corresponding to the configured default.
 - `traffic` is `tcp` or `udp`.
 - `base_image` must be in the administrator allowlist.
 - Setup scripts run at image-build time and therefore are trusted code.

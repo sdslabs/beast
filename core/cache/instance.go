@@ -15,7 +15,8 @@ type Instance struct {
 	ChallengeName  string    `json:"challenge_name"`
 	ContainerID    string    `json:"container_id"`
 	PortOwner      string    `json:"port_owner"`
-	Port           uint32    `json:"port"`
+	Port           []uint32  `json:"port"`
+	DefaultPort    uint32    `json:"default_port"`
 	UserID         string    `json:"user_id"`
 	Username       string    `json:"username"`
 	CreatedAt      time.Time `json:"created_at"`
