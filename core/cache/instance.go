@@ -3,8 +3,11 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/utils"
+	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -59,38 +62,6 @@ func MarkInstanceSpawning(id string) (func(), error) {
 	}, nil
 }
 
-func SaveInstance(instance *Instance, ttl time.Duration) error {
-	if Cache == nil {
-		return fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	data, err := json.Marshal(instance)
-	if err != nil {
-		return fmt.Errorf("failed to marshal instance: %w", err)
-	}
-
-	key := utils.InstanceToKey(instance.InstanceID)
-	expiryKey := utils.InstanceExpiryToKey(instance.InstanceID)
-	userKey := utils.UserChallengeToKey(instance.UserID, instance.ChallengeName)
-	pipe := Cache.TxPipeline()
-	pipe.Set(ctx, key, data, 0)
-	pipe.Set(ctx, expiryKey, instance.InstanceID, ttl)
-	pipe.Set(ctx, userKey, instance.InstanceID, ttl)
-	pipe.SAdd(ctx, utils.InstancesSetKey, instance.InstanceID)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("save instance metadata: %w", err)
-	}
-
-	log.Debugf("Saved instance %s for user %s, challenge %s, port %d, expires in %v",
-		instance.InstanceID, instance.UserID, instance.ChallengeName, instance.Port, ttl)
-
-	return nil
-}
-
 func GetInstance(instanceID string) (*Instance, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
@@ -119,138 +90,64 @@ func GetUserInstance(userID, challengeName string) (*Instance, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
 	}
+	return instanceForMapping(context.Background(), utils.UserChallengeToKey(userID, challengeName))
+}
 
-	ctx := context.Background()
-	CacheMutex.RLock()
-	defer CacheMutex.RUnlock()
-
-	userKey := utils.UserChallengeToKey(userID, challengeName)
-	instanceID, err := Cache.Get(ctx, userKey).Result()
+func instanceForMapping(ctx context.Context, key string) (*Instance, error) {
+	id, err := Cache.Get(ctx, key).Result()
 	if err != nil {
 		return nil, fmt.Errorf("user instance not found: %w", err)
 	}
-
-	key := utils.InstanceToKey(instanceID)
-	data, err := Cache.Get(ctx, key).Bytes()
-	if err != nil {
-		return nil, fmt.Errorf("instance not found: %w", err)
-	}
-
-	var instance Instance
-	err = json.Unmarshal(data, &instance)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal instance: %w", err)
-	}
-
-	return &instance, nil
+	return GetInstance(id)
 }
 
 func GetUserInstances(userID string) ([]*Instance, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
 	}
-
 	ctx := context.Background()
-	CacheMutex.RLock()
-	defer CacheMutex.RUnlock()
-
-	pattern := utils.UserChallengesAllKey(userID)
 	var instances []*Instance
-
-	iter := Cache.Scan(ctx, 0, pattern, 0).Iterator()
+	iter := Cache.Scan(ctx, 0, utils.UserChallengesAllKey(userID), 0).Iterator()
 	for iter.Next(ctx) {
-		userKey := iter.Val()
-		instanceID, err := Cache.Get(ctx, userKey).Result()
-		if err != nil {
-			continue
+		instance, err := instanceForMapping(ctx, iter.Val())
+		if errors.Is(err, redis.Nil) {
+			continue // lease expired during the scan
 		}
-
-		key := utils.InstanceToKey(instanceID)
-		data, err := Cache.Get(ctx, key).Bytes()
 		if err != nil {
-			continue
+			return nil, err
 		}
-
-		var instance Instance
-		err = json.Unmarshal(data, &instance)
-		if err != nil {
-			continue
-		}
-
-		instances = append(instances, &instance)
+		instances = append(instances, instance)
 	}
-
-	return instances, nil
+	return instances, iter.Err()
 }
 
 func GetAllInstances() ([]*Instance, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
 	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	instanceIDs, err := Cache.SMembers(ctx, utils.InstancesSetKey).Result()
+	ids, err := Cache.SMembers(context.Background(), utils.InstancesSetKey).Result()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get instance IDs: %w", err)
 	}
-
-	var instances []*Instance
-	for _, id := range instanceIDs {
-		key := utils.InstanceToKey(id)
-		data, err := Cache.Get(ctx, key).Bytes()
-		if err != nil {
-			continue
+	instances := make([]*Instance, 0, len(ids))
+	for _, id := range ids {
+		instance, err := GetInstance(id)
+		if errors.Is(err, redis.Nil) {
+			continue // concurrently deleted
 		}
-
-		var instance Instance
-		err = json.Unmarshal(data, &instance)
 		if err != nil {
-			continue
+			return nil, err
 		}
-
-		instances = append(instances, &instance)
+		instances = append(instances, instance)
 	}
-
 	return instances, nil
 }
 
 func GetChallengeInstances(challengeName string) ([]*Instance, error) {
-	if Cache == nil {
-		return nil, fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	instanceIDs, err := Cache.SMembers(ctx, utils.InstancesSetKey).Result()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get instance IDs: %w", err)
-	}
-
-	var instances []*Instance
-	for _, id := range instanceIDs {
-		key := utils.InstanceToKey(id)
-		data, err := Cache.Get(ctx, key).Bytes()
-		if err != nil {
-			continue
-		}
-
-		var instance Instance
-		err = json.Unmarshal(data, &instance)
-		if err != nil {
-			continue
-		}
-
-		if instance.ChallengeName == challengeName {
-			instances = append(instances, &instance)
-		}
-	}
-
-	return instances, nil
+	instances, err := GetAllInstances()
+	return slices.DeleteFunc(instances, func(i *Instance) bool {
+		return i.ChallengeName != challengeName
+	}), err
 }
 
 func DeleteInstance(instanceID string) error {
@@ -367,24 +264,6 @@ func CountUserInstances(userID string) (int, error) {
 	return count, iter.Err()
 }
 
-func GetInstanceTTL(instanceID string) (time.Duration, error) {
-	if Cache == nil {
-		return 0, fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.RLock()
-	defer CacheMutex.RUnlock()
-
-	expiryKey := utils.InstanceExpiryToKey(instanceID)
-	ttl, err := Cache.TTL(ctx, expiryKey).Result()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get TTL: %w", err)
-	}
-
-	return ttl, nil
-}
-
 func QueueInstanceForDeletion(instanceID string) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")
@@ -444,45 +323,10 @@ func PendingInstanceDeletions() ([]string, error) {
 	return Cache.SMembers(ctx, utils.InstanceDeletionQueue).Result()
 }
 
-func GetDeletionQueueLength() (int64, error) {
-	ids, err := PendingInstanceDeletions()
-	return int64(len(ids)), err
-}
-
 func GetExpiredInstances() ([]*Instance, error) {
-	if Cache == nil {
-		return nil, fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	instanceIDs, err := Cache.SMembers(ctx, utils.InstancesSetKey).Result()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get instance IDs: %w", err)
-	}
-
+	instances, err := GetAllInstances()
 	now := time.Now()
-	var expired []*Instance
-
-	for _, id := range instanceIDs {
-		key := utils.InstanceToKey(id)
-		data, err := Cache.Get(ctx, key).Bytes()
-		if err != nil {
-			return nil, fmt.Errorf("read expiring instance %s: %w", id, err)
-		}
-
-		var instance Instance
-		err = json.Unmarshal(data, &instance)
-		if err != nil {
-			continue
-		}
-
-		if instance.ExpiresAt.Before(now) {
-			expired = append(expired, &instance)
-		}
-	}
-
-	return expired, nil
+	return slices.DeleteFunc(instances, func(i *Instance) bool {
+		return i.ExpiresAt.After(now)
+	}), err
 }

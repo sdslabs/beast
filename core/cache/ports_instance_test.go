@@ -191,7 +191,7 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		ServerDeployed: "localhost",
 	}
 
-	if err := SaveInstance(instance, 50*time.Millisecond); err != nil {
+	if err := publishTestInstance(instance, 50*time.Millisecond); err != nil {
 		t.Fatalf("save instance: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -227,7 +227,7 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 	if err := DeleteInstance(instanceID); err != nil {
 		t.Fatalf("delete instance metadata: %v", err)
 	}
-	if n, err := GetDeletionQueueLength(); err != nil || n != 0 {
+	if n, err := pendingCount(); err != nil || n != 0 {
 		t.Fatalf("acknowledgement left pending work: %d, %v", n, err)
 	}
 	if _, err := GetInstance(instanceID); err == nil {
@@ -241,7 +241,7 @@ func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
 		t.Skip("requires isolated deletion queue")
 	}
 	old := Instance{InstanceID: "old", UserID: "u", ChallengeName: "c", ExpiresAt: time.Now().Add(time.Minute)}
-	if err := SaveInstance(&old, time.Minute); err != nil {
+	if err := publishTestInstance(&old, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := ExtendInstance(old.InstanceID, time.Minute); err != nil {
@@ -250,7 +250,7 @@ func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
 	if err := QueueInstanceForDeletion(old.InstanceID); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := GetDeletionQueueLength(); err != nil || n != 0 {
+	if n, err := pendingCount(); err != nil || n != 0 {
 		t.Fatalf("queued extended lease: %d, %v", n, err)
 	}
 	if err := Cache.Del(context.Background(), utils.InstanceExpiryToKey(old.InstanceID), utils.UserChallengeToKey("u", "c")).Err(); err != nil {
@@ -258,7 +258,7 @@ func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
 	}
 	next := old
 	next.InstanceID = "new"
-	if err := SaveInstance(&next, time.Minute); err != nil {
+	if err := publishTestInstance(&next, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -266,7 +266,7 @@ func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := GetDeletionQueueLength(); err != nil || n != 1 {
+	if n, err := pendingCount(); err != nil || n != 1 {
 		t.Fatalf("duplicate expiry events: %d, %v", n, err)
 	}
 	if err := ExtendInstance(old.InstanceID, time.Minute); err == nil {
@@ -317,4 +317,23 @@ func TestRedisExpiryMarkerSubscription(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for Redis expiry marker event")
 	}
+}
+
+func publishTestInstance(instance *Instance, ttl time.Duration) error {
+	reservation, err := ReserveSpawn(instance.UserID)
+	if err != nil {
+		return err
+	}
+	defer reservation.Release()
+	clear, err := MarkInstanceSpawning(instance.InstanceID)
+	if err != nil {
+		return err
+	}
+	defer clear()
+	return reservation.Publish(instance, ttl)
+}
+
+func pendingCount() (int, error) {
+	ids, err := PendingInstanceDeletions()
+	return len(ids), err
 }
