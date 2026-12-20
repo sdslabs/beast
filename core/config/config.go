@@ -198,8 +198,7 @@ func (config *InstanceConfig) Validate() {
 	if config.DefaultExpiration <= 0 {
 		config.DefaultExpiration = core.DEFAULT_MINIMUM_EXTEND_TIME
 	}
-	if config.MaxExtension <= config.DefaultExpiration {
-		config.DefaultExpiration = core.DEFAULT_MINIMUM_EXTEND_TIME
+	if config.MaxExtension <= 0 {
 		config.MaxExtension = core.DEFAULT_MAXIMUM_EXTEND_TIME
 	}
 	if config.MaxInstancesPerUser <= 0 {
