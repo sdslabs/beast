@@ -274,7 +274,11 @@ func QueueExpiredInstances() {
 	}
 }
 
+var instanceDeletionMutex sync.Mutex
+
 func ProcessInstanceDeletionQueue() {
+	instanceDeletionMutex.Lock()
+	defer instanceDeletionMutex.Unlock()
 	log.Debug("Processing instance deletion queue")
 
 	for i := 0; i < 10; i++ {
