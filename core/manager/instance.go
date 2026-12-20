@@ -60,7 +60,13 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 		return nil, fmt.Errorf("challenge %s has not been committed (no image available)", challengeName)
 	}
 
-	serverDeployed := selectServerForInstance()
+	serverDeployed := challenge.ServerDeployed
+	if challenge.Status != core.DEPLOY_STATUS["deployed"] {
+		return nil, fmt.Errorf("challenge %s is not deployed", challengeName)
+	}
+	if server, ok := cfg.Cfg.AvailableServers[serverDeployed]; !ok || !server.Active {
+		return nil, fmt.Errorf("deployment worker %q is unavailable", serverDeployed)
+	}
 
 	instanceID := uuid.New().String()[:12]
 
@@ -108,7 +114,7 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 			return nil, err
 		}
 
-		if serverDeployed == core.LOCALHOST || serverDeployed == "" {
+		if cfg.Cfg.UseLocalDockerDaemon(serverDeployed) {
 			err = addUserSSHKeyLocal(containerID, userSSHKey)
 		} else {
 			err = addUserSSHKeyRemote(containerID, cfg.Cfg.AvailableServers[serverDeployed], userSSHKey)
@@ -152,7 +158,7 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 		}
 
 		if slices.Contains(config.Challenge.Env.Ports, core.SSH_PORT) {
-			if serverDeployed == core.LOCALHOST || serverDeployed == "" {
+			if cfg.Cfg.UseLocalDockerDaemon(serverDeployed) {
 				err = addUserSSHKeyLocal(containerID, userSSHKey)
 			} else {
 				err = addUserSSHKeyRemote(containerID, cfg.Cfg.AvailableServers[serverDeployed], userSSHKey)
@@ -361,14 +367,6 @@ func allocateInstancePortsCompose(host string, env cfg.ChallengeEnv) (map[string
 	}
 
 	return ports, nil
-}
-
-func selectServerForInstance() string {
-	availableServer, err := remoteManager.ServerQueue.GetNextAvailableInstance()
-	if err == nil && availableServer.Name != "" {
-		return availableServer.Name
-	}
-	return core.LOCALHOST
 }
 
 func verifyCheckLocal(containerId string) (string, error) {
