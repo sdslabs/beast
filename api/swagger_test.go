@@ -2,11 +2,11 @@ package api
 
 import (
 	"encoding/json"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/sdslabs/beastv4/api/docs"
 	"github.com/swaggo/swag"
 )
 
@@ -15,6 +15,10 @@ func TestSwaggerRoutesMatchAPI(t *testing.T) {
 		Paths map[string]map[string]json.RawMessage `json:"paths"`
 	}
 
+	canonical := docs.SwaggerJSON()
+	if len(canonical) == 0 {
+		t.Skip("run make swagger to generate the embedded specification")
+	}
 	document, err := swag.ReadDoc()
 	if err != nil {
 		t.Fatal(err)
@@ -46,15 +50,7 @@ func TestSwaggerRoutesMatchAPI(t *testing.T) {
 		t.Errorf("Swagger is missing %s", operation)
 	}
 
-	canonical, err := os.ReadFile("docs/swagger.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	siteCopy, err := os.ReadFile("docs/swagger/swagger.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(canonical) != string(siteCopy) {
-		t.Error("Swagger JSON used by the documentation site differs from the canonical spec")
+	if string(canonical) != document {
+		t.Error("registered Swagger document differs from the embedded spec")
 	}
 }

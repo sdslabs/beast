@@ -45,7 +45,7 @@ check_format:
 	@echo "[*] Checking for formatting errors using gofmt"
 	@./scripts/build/check_gofmt.sh
 
-test: check_format
+test: check_format swagger
 	@$(GO) test ./...
 
 test-examples:
