@@ -322,7 +322,7 @@ func CommitContainer(containerId string) (string, error) {
 		return "", err
 	}
 
-	return commitResp.ID, nil
+	return NormalizeImageID(commitResp.ID)
 }
 
 func RunCommandInContainer(containerID string, cmd []string) (ExecResult, error) {

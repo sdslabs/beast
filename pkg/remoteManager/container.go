@@ -229,8 +229,7 @@ func CommitContainerRemote(containerID string, server config.AvailableServer) (s
 	if err != nil {
 		return "", fmt.Errorf("error committing container: %w", err)
 	}
-	imageID := strings.TrimSpace(output)
-	return imageID, nil
+	return cr.NormalizeImageID(output)
 }
 
 func DeployContainerFromComposeRemote(challengeName string, projectName string, stagedDir string, composeFileName string, server config.AvailableServer, ports map[string]uint32) (string, error) {

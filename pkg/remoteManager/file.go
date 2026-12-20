@@ -11,6 +11,7 @@ import (
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
+	"github.com/sdslabs/beastv4/pkg/cr"
 	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 )
@@ -100,18 +101,13 @@ func BuildImageFromTarContextRemote(challengeName string, imageTag string, stage
 	if err != nil {
 		return []byte{}, "", fmt.Errorf("failed to build docker image: %s\nOutput: %s", err, output)
 	}
-	getImageIDCmd := fmt.Sprintf(
-		"docker images --format '{{.Repository}} {{.ID}}' | grep %s | awk '{print $2}'",
-		imageTag,
-	)
+	getImageIDCmd := fmt.Sprintf("docker image inspect --format '{{.Id}}' -- '%s'", strings.ReplaceAll(imageTag, "'", `'\''`))
 	imageID, err := RunCommandOnServer(server, getImageIDCmd)
 	if err != nil {
-		log.Fatalf("Failed to retrieve Docker image ID: %v", err)
+		return []byte(output), "", fmt.Errorf("retrieve Docker image ID: %w", err)
 	}
-	if imageID == "" {
-		return []byte{}, "", fmt.Errorf("failed to retrieve Docker image ID")
-	}
-	return []byte(output), strings.TrimSpace(imageID), nil
+	id, err := cr.NormalizeImageID(imageID)
+	return []byte(output), id, err
 }
 
 func BuildImagesFromComposeRemote(challengeName, imageTag, stagedDir string, server config.AvailableServer, noCache bool) ([]byte, error) {

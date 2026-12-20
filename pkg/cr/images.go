@@ -104,8 +104,8 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 
 	images, err := SearchImageByFilter(map[string]string{"reference": fmt.Sprintf("%s:latest", challengeTag)})
 	if len(images) > 0 {
-		log.Infof("Image ID for the image built is : %s", images[0].ID[7:])
-		return buf, images[0].ID[7:], nil
+		id, err := NormalizeImageID(images[0].ID)
+		return buf, id, err
 	}
 
 	return buf, "", err
