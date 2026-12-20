@@ -111,7 +111,15 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 
 	// Copy those additional contexts to the staging area, so we can provide them for
 	// user to download.
-	copyAdditionalContextToStaging(additionalCtx, stagingDir)
+	for name, source := range additionalCtx {
+		target := filepath.Join(stagingDir, name)
+		if err := utils.RemoveFileIfExists(target); err != nil {
+			return err
+		}
+		if err := utils.CopyFile(source, target); err != nil {
+			return fmt.Errorf("stage %s: %w", name, err)
+		}
+	}
 
 	log.Debug("Copying Content to Static Folder")
 
