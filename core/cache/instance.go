@@ -279,7 +279,8 @@ func DeleteInstance(instanceID string) error {
 		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
 		redis.call("DEL", KEYS[1], KEYS[3])
 		redis.call("SREM", KEYS[4], ARGV[1])
-		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey}, instanceID).Err(); err != nil {
+		redis.call("SREM", KEYS[5], ARGV[1])
+		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID).Err(); err != nil {
 		return fmt.Errorf("delete instance metadata: %w", err)
 	}
 
@@ -411,7 +412,7 @@ func QueueInstanceForDeletion(instanceID string) error {
 	queued, err := Cache.Eval(ctx, `
 		if redis.call("EXISTS", KEYS[3]) == 1 or redis.call("GET", KEYS[1]) ~= ARGV[2]
 			or redis.call("SISMEMBER", KEYS[4], ARGV[1]) == 0 then return 0 end
-		redis.call("LPUSH", KEYS[5], ARGV[2])
+		redis.call("SADD", KEYS[5], ARGV[1])
 		redis.call("SREM", KEYS[4], ARGV[1])
 		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
 		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID, data).Int()
@@ -428,7 +429,9 @@ func QueueInstanceForDeletion(instanceID string) error {
 	return nil
 }
 
-func PopInstanceForDeletion() (*Instance, error) {
+// PendingInstanceDeletions leaves work in Redis until the runtime and ports
+// are both cleaned up. A failed read or controller restart needs no requeue.
+func PendingInstanceDeletions() ([]string, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
 	}
@@ -437,22 +440,7 @@ func PopInstanceForDeletion() (*Instance, error) {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
-	data, err := Cache.RPop(ctx, utils.InstanceDeletionQueue).Bytes()
-	if err != nil {
-		if err.Error() == "redis: nil" {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to pop from deletion queue: %w", err)
-	}
-
-	var instance Instance
-	err = json.Unmarshal(data, &instance)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal instance from queue: %w", err)
-	}
-
-	log.Debugf("Popped instance %s from deletion queue", instance.InstanceID)
-	return &instance, nil
+	return Cache.SMembers(ctx, utils.InstanceDeletionQueue).Result()
 }
 
 func DeleteInstanceMetadata(instanceID string) error {
@@ -471,6 +459,7 @@ func DeleteInstanceMetadata(instanceID string) error {
 	pipe.Del(ctx, key)
 	pipe.Del(ctx, expiryKey)
 	pipe.SRem(ctx, utils.InstancesSetKey, instanceID)
+	pipe.SRem(ctx, utils.InstanceDeletionQueue, instanceID)
 
 	_, err := pipe.Exec(ctx)
 	if err != nil {
@@ -480,45 +469,9 @@ func DeleteInstanceMetadata(instanceID string) error {
 	return nil
 }
 
-func RestoreQueuedInstance(instance *Instance) error {
-	if Cache == nil {
-		return fmt.Errorf("redis cache not initialized")
-	}
-	if instance == nil {
-		return fmt.Errorf("instance is nil")
-	}
-
-	ctx := context.Background()
-	CacheMutex.Lock()
-	defer CacheMutex.Unlock()
-
-	data, err := json.Marshal(instance)
-	if err != nil {
-		return fmt.Errorf("failed to marshal instance: %w", err)
-	}
-
-	pipe := Cache.TxPipeline()
-	pipe.Set(ctx, utils.InstanceToKey(instance.InstanceID), data, 0)
-	pipe.SAdd(ctx, utils.InstancesSetKey, instance.InstanceID)
-
-	_, err = pipe.Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to restore queued instance metadata: %w", err)
-	}
-
-	return nil
-}
-
 func GetDeletionQueueLength() (int64, error) {
-	if Cache == nil {
-		return 0, fmt.Errorf("redis cache not initialized")
-	}
-
-	ctx := context.Background()
-	CacheMutex.RLock()
-	defer CacheMutex.RUnlock()
-
-	return Cache.LLen(ctx, utils.InstanceDeletionQueue).Result()
+	ids, err := PendingInstanceDeletions()
+	return int64(len(ids)), err
 }
 
 func GetExpiredInstances() ([]*Instance, error) {
