@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,32 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func newTestCache(t *testing.T) *redis.Client {
+	t.Helper()
+	addr := os.Getenv("BEAST_TEST_REDIS_ADDR")
+	if addr == "" {
+		addr = "localhost:6379"
+	}
+	db := 0
+	if raw := os.Getenv("BEAST_TEST_REDIS_DB"); raw != "" {
+		var err error
+		db, err = strconv.Atoi(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := redis.NewClient(&redis.Options{
+		Addr: addr, DB: db, Username: os.Getenv("BEAST_TEST_REDIS_USER"), Password: os.Getenv("BEAST_TEST_REDIS_PASSWORD"),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if os.Getenv("BEAST_TEST_REDIS_ADDR") != "" {
+		if err := client.Ping(context.Background()).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return client
+}
 
 func setupTestDB(t *testing.T) func() {
 	t.Helper()
@@ -84,16 +111,14 @@ func setupTestDB(t *testing.T) func() {
 	}
 
 	// Setup Redis cache
-	if cache.Cache == nil {
-		cache.CacheMutex = &sync.Mutex{}
-		cache.Cache = redis.NewClient(&redis.Options{
-			Addr: "localhost:6379",
-		})
-	}
+	previousCache, previousCacheMutex := cache.Cache, cache.CacheMutex
+	cache.CacheMutex = &sync.Mutex{}
+	cache.Cache = newTestCache(t)
 
 	auth.Init(100, 32, 3600, "beast-test", "secret-test-jwt-key", []string{"manager"}, []string{"admin"}, []string{"contestant"})
 
 	return func() {
+		cache.Cache, cache.CacheMutex = previousCache, previousCacheMutex
 		database.Db = previousDB
 		database.DBMux = previousMux
 		_ = sqlDB.Close()
@@ -226,7 +251,9 @@ func TestChallengeInfoHandlerReturnsPortsAndInstancedFlag(t *testing.T) {
 			Port:          []uint32{31234},
 			ExpiresAt:     time.Now().Add(10 * time.Minute),
 		}
-		if err := cache.SaveInstance(activeInstance, 10*time.Minute); err == nil {
+		if err := cache.SaveInstance(activeInstance, 10*time.Minute); err != nil {
+			t.Fatal(err)
+		} else {
 			defer func() {
 				_ = cache.DeleteInstance("inst-active-test")
 			}()

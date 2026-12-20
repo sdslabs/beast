@@ -10,14 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/core"
-	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/pkg/auth"
@@ -47,21 +44,6 @@ func setupHandlerTestEnv(t *testing.T) func() {
 
 	prevCfg := config.Cfg
 	prevSkip := config.SkipAuthorization
-	prevCache := cache.Cache
-	prevCacheMux := cache.CacheMutex
-
-	redisHost := os.Getenv("REDIS_HOST")
-	if redisHost == "" {
-		redisHost = "localhost"
-	}
-	redisPort := os.Getenv("REDIS_PORT")
-	if redisPort == "" {
-		redisPort = "6379"
-	}
-	cache.CacheMutex = &sync.Mutex{}
-	cache.Cache = redis.NewClient(&redis.Options{
-		Addr: fmt.Sprintf("%s:%s", redisHost, redisPort),
-	})
 
 	config.Cfg = &config.BeastConfig{
 		JWTSecret: "secret-test-jwt-key",
@@ -81,11 +63,6 @@ func setupHandlerTestEnv(t *testing.T) func() {
 		dynamicScoreWorkerMu.Lock()
 		config.Cfg = prevCfg
 		config.SkipAuthorization = prevSkip
-		if cache.Cache != nil && cache.Cache != prevCache {
-			_ = cache.Cache.Close()
-		}
-		cache.Cache = prevCache
-		cache.CacheMutex = prevCacheMux
 		invalidateLeaderboardCaches()
 		cleanupDB()
 		dynamicScoreWorkerMu.Unlock()
