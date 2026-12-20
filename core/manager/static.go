@@ -33,7 +33,7 @@ import (
 // This directory is automatically populated with the desired challenge static files
 // when the challenge is commanded to be staged.
 func DeployStaticContentContainer() error {
-	err := coreutils.CleanupContainerByFilter("name", core.BEAST_STATIC_CONTAINER_NAME)
+	err := coreutils.CleanupLocalContainer(core.BEAST_STATIC_CONTAINER_NAME)
 	if err != nil {
 		log.Errorf("Error while cleaning old static content container : %s", err)
 		return errors.New("CLEANUP_ERROR")
@@ -101,7 +101,7 @@ func DeployStaticContentContainer() error {
 // This cleans up the container deployed by DeployStaticContentContainer function
 // The image is preserved after calling the function and thus need not be build again.
 func UndeployStaticContentContainer() error {
-	err := coreutils.CleanupContainerByFilter("name", core.BEAST_STATIC_CONTAINER_NAME)
+	err := coreutils.CleanupLocalContainer(core.BEAST_STATIC_CONTAINER_NAME)
 	if err != nil {
 		log.Errorf("Error while cleaning old static content container : %s", err)
 		return err
