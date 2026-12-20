@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -227,6 +228,7 @@ func ExtractPortsFromCompose(composeFile string) ([]string, error) {
 		}
 	}
 
+	sort.Strings(portVariables)
 	return portVariables, nil
 }
 

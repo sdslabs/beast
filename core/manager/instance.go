@@ -113,8 +113,8 @@ func SpawnInstance(challengeName, userID, username string, userSSHKey string) (*
 			return nil, fmt.Errorf("failed to allocate instance ports: %s", err.Error())
 		}
 
-		for _, v := range ports {
-			port = append(port, v)
+		for _, name := range portVariables {
+			port = append(port, ports[name])
 		}
 
 		containerID, checkManifest, err = deployInstanceFromCompose(instanceID, challengeName, &config, challengeStagingDir, serverDeployed, ports)

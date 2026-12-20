@@ -16,6 +16,20 @@ func writeComposeTestFile(t *testing.T, content string) string {
 	return path
 }
 
+func TestComposePortOrderAcrossServices(t *testing.T) {
+	path := writeComposeTestFile(t, `
+services:
+  web:
+    ports: ["${WEB_PORT}:80"]
+  api:
+    ports: ["${API_PORT}:8080"]
+`)
+	names, err := ExtractPortsFromCompose(path)
+	if err != nil || strings.Join(names, ",") != "API_PORT,WEB_PORT" {
+		t.Fatalf("Compose port order: %v, %v", names, err)
+	}
+}
+
 func TestValidateInstancedComposeSSHContractValid(t *testing.T) {
 	composeFile := writeComposeTestFile(t, `
 version: '3.8'
