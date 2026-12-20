@@ -52,7 +52,7 @@ func CommitChallengeContainer(challName string) error {
 		return err
 	}
 
-	if chall.Status != core.DEPLOY_STATUS["deployed"] || !coreUtils.IsContainerIdValid(chall.ContainerId) {
+	if chall.Status != core.DEPLOY_STATUS["deployed"] || chall.ContainerId == "" {
 		log.Errorf("Challenge : %s not deployed", challName)
 		return fmt.Errorf("challenge is not deployed")
 	}
@@ -188,7 +188,7 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 			log.Debugf("Found an already deployed docker-compose challenge: %s", challengeName)
 			return nil, fmt.Errorf("challenge already deployed")
 		}
-	} else if coreUtils.IsContainerIdValid(challenge.ContainerId) {
+	} else if challenge.ContainerId != "" {
 		var containers, remoteContainers []containerType.Container
 		if config.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
 			containers, err = cr.SearchRunningContainerByFilter(map[string]string{"id": challenge.ContainerId})
@@ -214,7 +214,7 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 			log.Debugf("Found an already running instance of the challenge with container ID %s", challenge.ContainerId)
 			return nil, fmt.Errorf("challenge already deployed")
 		} else {
-			if err = database.UpdateChallenge(&challenge, map[string]interface{}{"ContainerId": coreUtils.GetTempContainerId(challengeName)}); err != nil {
+			if err = database.UpdateChallenge(&challenge, map[string]interface{}{"ContainerId": ""}); err != nil {
 				log.Errorf("Error while saving challenge state in database : %s", err)
 				return nil, errors.New("DATABASE ERROR")
 			}
@@ -241,7 +241,7 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 		}, nil
 	}
 
-	if coreUtils.IsImageIdValid(challenge.ImageId) {
+	if challenge.ImageId != "" {
 		var imageExist bool
 		var err error
 		log.Warnf("server: %s", challenge.ServerDeployed)
@@ -274,7 +274,7 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 				Info: info,
 			}, nil
 		} else {
-			if err = database.UpdateChallenge(&challenge, map[string]interface{}{"ImageId": coreUtils.GetTempImageId(challengeName)}); err != nil {
+			if err = database.UpdateChallenge(&challenge, map[string]interface{}{"ImageId": ""}); err != nil {
 				log.Errorf("Error while saving challenge state in database : %s", err)
 				return nil, errors.New("DATABASE ERROR")
 			}
@@ -684,7 +684,7 @@ func undeployChallenge(challengeName string, purge bool) error {
 			// was in staging state(and deployed is cancled) then we can neither deploy new
 			// version nor we can undeploy the existing version(since it does not exist)
 			// So this....
-			if challenge.ContainerId == coreUtils.GetTempContainerId(challengeName) {
+			if challenge.ContainerId == "" {
 				log.Warnf("No instance of challenge(%s) deployed", challengeName)
 			} else {
 				log.Debug("Removing challenge instance for ", challengeName)
@@ -717,7 +717,7 @@ func undeployChallenge(challengeName string, purge bool) error {
 
 	err = database.UpdateChallenge(&challenge, map[string]interface{}{
 		"status":      core.DEPLOY_STATUS["undeployed"],
-		"ContainerId": coreUtils.GetTempContainerId(challengeName),
+		"ContainerId": "",
 	})
 
 	if err != nil {

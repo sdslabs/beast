@@ -29,7 +29,7 @@ func CleanupLocalContainer(name string) error {
 }
 
 func CleanupChallengeContainers(chall *database.Challenge) error {
-	if chall.Instanced || !IsContainerIdValid(chall.ContainerId) {
+	if chall.Instanced || chall.ContainerId == "" {
 		return nil
 	}
 	owner := chall.ContainerId
@@ -54,7 +54,7 @@ func CleanupChallengeContainers(chall *database.Challenge) error {
 	if err := cache.FreeContainerPortsOnHost(chall.ServerDeployed, owner); err != nil {
 		return err
 	}
-	return database.UpdateChallenge(chall, map[string]any{"ContainerId": GetTempContainerId(chall.Name)})
+	return database.UpdateChallenge(chall, map[string]any{"ContainerId": ""})
 }
 
 func CleanupChallengeImage(chall *database.Challenge) error {
@@ -73,7 +73,7 @@ func CleanupChallengeImage(chall *database.Challenge) error {
 		}
 	}
 
-	return database.UpdateChallenge(chall, map[string]any{"ImageId": GetTempImageId(chall.Name)})
+	return database.UpdateChallenge(chall, map[string]any{"ImageId": ""})
 }
 
 func CleanupChallengeIfExist(config cfg.BeastChallengeConfig) error {
@@ -93,7 +93,7 @@ func CleanupChallengeIfExist(config cfg.BeastChallengeConfig) error {
 		return fmt.Errorf("Error while cleaning up the container : %v", err)
 	}
 
-	if !IsImageIdValid(chall.ImageId) {
+	if chall.ImageId == "" {
 		log.Warn("Looks like we don't have the image ID in database for challenge, Nothing to remove")
 		return nil
 	}

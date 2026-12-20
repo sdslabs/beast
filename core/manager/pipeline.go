@@ -612,7 +612,7 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		}
 
 	} else {
-		if config.Challenge.Env.DockerCompose == "" && !coreUtils.IsImageIdValid(challenge.ImageId) {
+		if config.Challenge.Env.DockerCompose == "" && challenge.ImageId == "" {
 			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
 			return fmt.Errorf("COMMIT ERROR: Cannot skip commit step, no Image ID found for challenge.")
 		}

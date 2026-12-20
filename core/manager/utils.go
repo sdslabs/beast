@@ -521,8 +521,6 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			AuthorID:           userEntry.ID,
 			Format:             config.Challenge.Metadata.Type,
 			Status:             core.DEPLOY_STATUS["undeployed"],
-			ContainerId:        coreUtils.GetTempContainerId(config.Challenge.Metadata.Name),
-			ImageId:            coreUtils.GetTempImageId(config.Challenge.Metadata.Name),
 			MaxAttemptLimit:    config.Challenge.Metadata.MaxAttemptLimit,
 			PreReqs:            strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
 			DynamicFlag:        config.Challenge.Metadata.DynamicFlag,

@@ -86,8 +86,7 @@ const ( // chall env
 	ALLOWED_MAX_PORT_VALUE       uint32 = 20000
 )
 const ( // default config
-	IMAGE_NA                 string  = "IMAGE_NA"
-	CONTAINER_NA             string  = "CONTAINER_NA"
+
 	MAX_QUEUE_SIZE           uint32  = 100
 	DEFAULT_TICKER_FREQUENCY int     = 1500
 	DEFAULT_PROBE_TIMEOUT    int     = 10

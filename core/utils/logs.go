@@ -24,7 +24,7 @@ func GetLogs(challname string, live bool) (*cr.Log, error) {
 		return nil, fmt.Errorf("The challenge is a static challenge, no log present")
 	}
 
-	if !IsContainerIdValid(chall.ContainerId) {
+	if chall.ContainerId == "" {
 		return nil, fmt.Errorf("Underlying challenge configuration present is not valid.")
 	}
 	var containers []container_types.Container
