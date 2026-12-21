@@ -3,8 +3,10 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
@@ -14,6 +16,14 @@ import (
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
 	"github.com/sdslabs/beastv4/utils"
 )
+
+// Spawns may run together, but teardown must see every completed publication.
+// Bound lock storage even for requests with arbitrary challenge names.
+var lifecycleLocks [256]sync.RWMutex
+
+func lifecycleLock(name string) *sync.RWMutex {
+	return &lifecycleLocks[crc32.ChecksumIEEE([]byte(name))%uint32(len(lifecycleLocks))]
+}
 
 // Compose owns ports by project, Docker by container ID.
 type challengeRuntime struct {

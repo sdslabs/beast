@@ -40,11 +40,17 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		return nil, fmt.Errorf("maximum instances limit reached (%d)", cfg.Cfg.InstanceConfig.MaxInstancesPerUser)
 	}
 
+	lock := lifecycleLock(challengeName)
+	lock.RLock()
+	defer lock.RUnlock()
 	challenge, err := database.QueryFirstChallengeEntry("name", challengeName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query challenge: %w", err)
 	}
 
+	if !challenge.Instanced || challenge.Status != core.DEPLOY_STATUS["deployed"] {
+		return nil, fmt.Errorf("challenge %s is not deployed for instancing", challengeName)
+	}
 	challengeStagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
 	configFile := filepath.Join(challengeStagingDir, core.CHALLENGE_CONFIG_FILE_NAME)
 
@@ -57,7 +63,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		return nil, fmt.Errorf("restore challenge runtime: %w", err)
 	}
 
-	if !config.Challenge.Metadata.IsInstanced() {
+	if !config.Challenge.Metadata.Instanced {
 		return nil, fmt.Errorf("challenge %s is not configured for instancing", challengeName)
 	}
 
@@ -66,9 +72,6 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	}
 
 	serverDeployed := challenge.ServerDeployed
-	if challenge.Status != core.DEPLOY_STATUS["deployed"] {
-		return nil, fmt.Errorf("challenge %s is not deployed", challengeName)
-	}
 	instanceID := uuid.New().String()[:12]
 	clearMarker, err := cache.MarkInstanceSpawning(instanceID)
 	if err != nil {

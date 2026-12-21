@@ -147,9 +147,8 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 
 	// Check if a container for the challenge is already deployed.
 
-	if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
+	if challenge.Instanced || challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
 		if challenge.Status == core.DEPLOY_STATUS["deployed"] {
-			log.Debugf("Found an already deployed docker-compose challenge: %s", challengeName)
 			return nil, fmt.Errorf("challenge already deployed")
 		}
 	} else if challenge.ContainerId != "" {
@@ -601,6 +600,9 @@ func unstageChallenge(challengeName string) error {
 // This function returns a error if the challenge was not found or if
 // an error happened while removing the challenge instance.
 func undeployChallenge(challengeName string, purge bool) error {
+	lock := lifecycleLock(challengeName)
+	lock.Lock()
+	defer lock.Unlock()
 	log.Infof("Got request to Undeploy challenge : %s", challengeName)
 
 	challenge, err := database.QueryFirstChallengeEntry("name", challengeName)

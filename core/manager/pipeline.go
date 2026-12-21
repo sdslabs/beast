@@ -262,6 +262,9 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	}
 
 	challengeName := filepath.Base(challengeDir)
+	lock := lifecycleLock(challengeName)
+	lock.Lock()
+	defer lock.Unlock()
 	configFile := filepath.Join(challengeDir, core.CHALLENGE_CONFIG_FILE_NAME)
 
 	config, err := cfg.LoadChallengeConfig(configFile)
@@ -295,7 +298,12 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		return fmt.Errorf("DB ERROR: %s : %s", challengeName, err)
 	}
 
-	// Using the challenge dir we got, update the database entries for the challenge.
+	if challenge.Instanced && challenge.Status == core.DEPLOY_STATUS["deployed"] {
+		return fmt.Errorf("challenge %s is already deployed; use redeploy", challengeName)
+	}
+	if challenge.ID != 0 && challenge.Instanced != config.Challenge.Metadata.Instanced {
+		return fmt.Errorf("cannot change instancing mode for existing challenge %s", challengeName)
+	}
 	err = UpdateOrCreateChallengeDbEntry(&challenge, config, "")
 	if err != nil {
 		log.Errorf("An error occured while creating db entry for challenge :: %s", challengeName)

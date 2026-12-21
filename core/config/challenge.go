@@ -176,10 +176,6 @@ type ChallengeMetadata struct {
 	InstanceExpiration int64    `toml:"instance_expiration"`
 }
 
-func (config *ChallengeMetadata) IsInstanced() bool {
-	return config.Instanced
-}
-
 func (config *ChallengeMetadata) GetInstanceExpiration() int64 {
 	if config.InstanceExpiration > 0 {
 		return config.InstanceExpiration
