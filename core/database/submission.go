@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type DynamicFlagClaim struct {
@@ -181,20 +182,35 @@ RETURNING id, tries, solved`,
 	}, nil
 }
 
-func MarkSubmissionSolved(userID, challengeID uint, flag string, cheating bool, now time.Time) (bool, error) {
-	tx := Db.Model(&UserChallenges{}).
-		Where("user_id = ? AND challenge_id = ? AND solved = ?", userID, challengeID, false).
-		Updates(map[string]interface{}{
-			"solved":     true,
-			"flag":       flag,
-			"cheating":   cheating,
-			"created_at": now,
-		})
-	if tx.Error != nil {
-		return false, tx.Error
-	}
-
-	return tx.RowsAffected > 0, nil
+// AwardSolve commits the winning submission, points and any rescore request together.
+func AwardSolve(userID, challengeID uint, flag string, dynamic bool, now time.Time) (bool, error) {
+	won := false
+	err := Db.Transaction(func(tx *gorm.DB) error {
+		// Serialize with point changes so this solver receives the delta exactly once.
+		var challenge Challenge
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("points").First(&challenge, challengeID).Error; err != nil {
+			return err
+		}
+		solve := tx.Model(&UserChallenges{}).
+			Where("user_id = ? AND challenge_id = ? AND NOT solved", userID, challengeID).
+			Updates(map[string]any{"solved": true, "flag": flag, "cheating": false, "created_at": now})
+		if solve.Error != nil || solve.RowsAffected == 0 {
+			return solve.Error
+		}
+		award := tx.Model(&User{}).Where("id = ?", userID).UpdateColumn("score", gorm.Expr("score + ?", challenge.Points))
+		if award.Error != nil {
+			return award.Error
+		}
+		if award.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		won = true
+		if dynamic {
+			return markDynamicScoreDirty(tx, challengeID, userID, now)
+		}
+		return nil
+	})
+	return won && err == nil, err
 }
 
 func MarkSubmissionCheating(userID, challengeID uint, flag string) error {
@@ -248,15 +264,8 @@ RETURNING user_id`,
 	}, nil
 }
 
-func AwardUserScore(userID uint, delta int64) error {
-	return Db.Model(&User{}).
-		Where("id = ?", userID).
-		UpdateColumn("score", gorm.Expr("CASE WHEN score + ? < 0 THEN 0 ELSE score + ? END", delta, delta)).
-		Error
-}
-
-func MarkDynamicScoreDirty(challengeID, userID uint, solvedAt time.Time) error {
-	return Db.Exec(`
+func markDynamicScoreDirty(tx *gorm.DB, challengeID, userID uint, solvedAt time.Time) error {
+	return tx.Exec(`
 INSERT INTO dynamic_score_dirty (created_at, updated_at, challenge_id, last_solve_at, last_solver_id)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (challenge_id) DO UPDATE
