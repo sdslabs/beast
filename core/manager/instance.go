@@ -53,8 +53,8 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		return nil, fmt.Errorf("failed to load challenge config: %w", err)
 	}
 
-	if err := config.Resources.ValidateRequiredFields(); err != nil {
-		return nil, fmt.Errorf("invalid challenge resource limits: %w", err)
+	if err := config.RestoreRuntime(challengeStagingDir); err != nil {
+		return nil, fmt.Errorf("restore challenge runtime: %w", err)
 	}
 
 	if !config.Challenge.Metadata.IsInstanced() {
@@ -79,15 +79,6 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	expirationSeconds := config.Challenge.Metadata.GetInstanceExpiration()
 	ttl := time.Duration(expirationSeconds) * time.Second
 
-	env := &config.Challenge.Env
-	if env.DockerCompose != "" {
-		err = env.LoadStagedComposePorts(challengeStagingDir)
-	} else {
-		err = env.ExtractPorts()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("load instance ports: %w", err)
-	}
 	runtime, err := startRuntime(&challenge, &config, instanceID)
 	if err != nil {
 		return nil, err

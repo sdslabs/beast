@@ -293,18 +293,20 @@ func (config *ChallengeEnv) TrafficType() cr.TrafficType {
 	return cr.TrafficType(config.Traffic)
 }
 
-// GetDefaultPort returns the default port used by the challenge from the challenge environment
-// configuration.
-func (config *ChallengeEnv) GetDefaultPort() uint32 {
-	if config.DefaultPort != 0 {
-		return config.DefaultPort
+// RestoreRuntime reloads defaults and derived ports from a validated stage
+// without requiring the worker's build context on the controller.
+func (config *BeastChallengeConfig) RestoreRuntime(dir string) error {
+	if err := config.Resources.ValidateRequiredFields(); err != nil {
+		return err
 	}
-	ports := config.Ports
-	if len(ports) == 0 {
-		return 0
+	env := &config.Challenge.Env
+	if env.DockerCompose != "" {
+		return env.loadStagedComposePorts(dir)
 	}
-
-	return ports[0]
+	if env.DockerCtx == "" {
+		env.DockerCtx = core.DEFAULT_DOCKER_FILE
+	}
+	return env.ExtractPorts()
 }
 
 func validateChallengeFile(challengeDir, relativePath, field string) error {
@@ -388,7 +390,7 @@ func (config *ChallengeEnv) ExtractPorts() error {
 		if config.DefaultPort == 0 {
 			config.DefaultPort = config.Ports[0]
 			log.Warnf("default port is 0 for challenge with default port : %d", config.Ports[0])
-		} else if !utils.UInt32InList(config.DefaultPort, config.Ports) {
+		} else if !seen[config.DefaultPort] {
 			return fmt.Errorf("default port %d was not found in assigned ports", config.DefaultPort)
 		}
 	}
@@ -411,7 +413,7 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 	return nil
 }
 
-func (config *ChallengeEnv) LoadStagedComposePorts(dir string) error {
+func (config *ChallengeEnv) loadStagedComposePorts(dir string) error {
 	data, err := os.ReadFile(filepath.Join(dir, "compose-ports.json"))
 	if err != nil {
 		return err

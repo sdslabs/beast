@@ -2,9 +2,8 @@ package manager
 
 import (
 	"bytes"
-	"errors"
-
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,11 +42,6 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	log.Debugf("Reading challenge config from : %s", challengeConfig)
 
 	if config.Challenge.Env.DockerCompose != "" {
-		// Validate against the complete source tree. The controller keeps only
-		// a copy of the definition when the build runs on a remote worker.
-		if err := config.Challenge.Env.ExtractPortsCompose(contextDir); err != nil {
-			return err
-		}
 		data, err := json.Marshal(config.Challenge.Env.PortVariables)
 		if err != nil {
 			return err
@@ -270,18 +264,7 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	if !skipStage {
 		err = config.ValidateRequiredFields(challengeDir)
 	} else if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
-		// The original TOML does not contain derived ports or resource defaults.
-		env := &config.Challenge.Env
-		if err = config.Resources.ValidateRequiredFields(); err == nil {
-			if env.DockerCompose != "" {
-				err = env.LoadStagedComposePorts(challengeDir)
-			} else {
-				if env.DockerCtx == "" {
-					env.DockerCtx = core.DEFAULT_DOCKER_FILE
-				}
-				err = env.ExtractPorts()
-			}
-		}
+		err = config.RestoreRuntime(challengeDir)
 	}
 	if err != nil {
 		return fmt.Errorf("validate challenge %s: %w", challengeName, err)
