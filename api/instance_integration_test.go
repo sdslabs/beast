@@ -22,6 +22,7 @@ import (
 	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/cr"
+	workerpool "github.com/sdslabs/beastv4/pkg/workerpool"
 	"github.com/sdslabs/beastv4/utils"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -182,7 +183,25 @@ default_port = 8081
 	if !result.Success || profile.Score != 100 || len(profile.Challenges) != 1 {
 		t.Fatalf("solve: %s, player: %+v", w.Body.String(), profile)
 	}
-	request("DELETE", path, alice, 200, nil)
+	done := make(chan bool, 1)
+	previousQueue := manager.Q
+	manager.Q = workerpool.InitQueue(1, done)
+	defer func() { manager.Q.Stop(); manager.Q = previousQueue }()
+	manager.Q.StartWorkers(&manager.Worker{})
+	check(manager.RedeployChallenge(schema))
+	select {
+	case <-done:
+		if errs := manager.Q.Errors(); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("redeploy did not finish")
+	}
+	var redeployed Challenge
+	request("GET", "info/challenge/"+schema, alice, 200, &redeployed)
+	if redeployed.ChallId != challengeID || !redeployed.SolveStatus || len(redeployed.Ports) != 0 {
+		t.Fatalf("redeploy lost solve or retained player runtime: %+v", redeployed)
+	}
 	request("GET", path, alice, 404, nil)
 	request("POST", path+"/spawn", bob, 200, nil) // only two ports: teardown must release both
 	request("DELETE", path, bob, 200, nil)
