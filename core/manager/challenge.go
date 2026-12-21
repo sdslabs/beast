@@ -121,8 +121,6 @@ func DeployChallengePipeline(challengeDir string) error {
 		NoCache:    false,
 	}
 
-	//TODO: add status queued
-
 	return Q.Push(wpool.Task{
 		ID:   challengeName,
 		Info: info,
@@ -707,65 +705,16 @@ func DeployChallenge(challengeName string) error {
 		return err
 	}
 
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
 	return Q.Push(*w)
 }
 
-func UndeployChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
+func queueChallenge(name, action string) error {
+	if _, err := database.QueryFirstChallengeEntry("name", name); err != nil {
 		return err
 	}
-
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_UNDEPLOY},
-		ID:   challengeName,
-	})
+	return Q.Push(wpool.Task{ID: name, Info: TaskInfo{Action: action}})
 }
 
-func PurgeChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_PURGE},
-		ID:   challengeName,
-	})
-}
-
-func RedeployChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_REDEPLOY},
-		ID:   challengeName,
-	})
-}
+func UndeployChallenge(name string) error { return queueChallenge(name, core.MANAGE_ACTION_UNDEPLOY) }
+func PurgeChallenge(name string) error    { return queueChallenge(name, core.MANAGE_ACTION_PURGE) }
+func RedeployChallenge(name string) error { return queueChallenge(name, core.MANAGE_ACTION_REDEPLOY) }

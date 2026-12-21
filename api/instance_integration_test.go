@@ -187,8 +187,12 @@ default_port = 8081
 	previousQueue := manager.Q
 	manager.Q = workerpool.InitQueue(1, done)
 	defer func() { manager.Q.Stop(); manager.Q = previousQueue }()
-	manager.Q.StartWorkers(&manager.Worker{})
 	check(manager.RedeployChallenge(schema))
+	if err := manager.PurgeChallenge(schema); err == nil {
+		t.Fatal("accepted a conflicting purge during redeploy")
+	}
+	request("GET", "info/challenge/"+schema, alice, 200, nil)
+	manager.Q.StartWorkers(&manager.Worker{})
 	select {
 	case <-done:
 		if errs := manager.Q.Errors(); len(errs) > 0 {
