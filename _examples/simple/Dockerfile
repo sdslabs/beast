@@ -1,18 +1,7 @@
 FROM ubuntu:24.04
-
-RUN groupadd -g 1337 beast-grp \
-    && useradd -u 1337 -g 1337 -ms /bin/bash beast
-
-RUN apt-get update && apt-get install -y --no-install-recommends gcc socat \
-    && rm -rf /var/lib/apt/lists/*
-
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev socat && rm -rf /var/lib/apt/lists/*
 WORKDIR /challenge
-COPY . /challenge
-
-RUN chmod u+x /challenge/setup.sh && /challenge/setup.sh \
-    && chmod 600 /challenge/beast.toml
-
-EXPOSE 10005
-
-USER beast
-CMD ["socat", "tcp-l:10005,fork,reuseaddr", "exec:./pwn"]
+COPY pwn_me.c setup.sh ./
+RUN sh setup.sh && echo 'BACKDOOR{SAMPLE_FLAG}' >flag.txt
+USER 1337:1337
+CMD ["socat", "TCP-LISTEN:10005,reuseaddr,fork", "EXEC:./pwn"]

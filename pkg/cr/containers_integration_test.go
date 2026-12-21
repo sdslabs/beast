@@ -17,11 +17,6 @@ func TestCreateSearchAndRemoveContainerIntegration(t *testing.T) {
 	image := os.Getenv("BEAST_TEST_DOCKER_IMAGE")
 	if image == "" {
 		image = "redis:7-alpine"
-		if exists, err := CheckIfImageExists(image); err != nil || !exists {
-			if fallbackExists, fallbackErr := CheckIfImageExists("redis:7"); fallbackErr == nil && fallbackExists {
-				image = "redis:7"
-			}
-		}
 	}
 
 	challengeName := fmt.Sprintf("beast-cr-integration-%d", time.Now().UnixNano())
@@ -32,6 +27,10 @@ func TestCreateSearchAndRemoveContainerIntegration(t *testing.T) {
 		ContainerName: containerName,
 		ChallengeName: challengeName,
 		MountsMap:     map[string]string{},
+		CPUShares:     512,
+		CPUsLimit:     0.25,
+		Memory:        512 << 20,
+		PidsLimit:     100,
 		Labels: map[string]string{
 			"beast.integration_test": "true",
 		},

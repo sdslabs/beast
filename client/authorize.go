@@ -1,12 +1,18 @@
 package client
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 )
+
+const maxAuthorizeResponseBytes = 1 << 20
 
 type Response struct {
 	Message   string `json:"message"`
@@ -14,34 +20,59 @@ type Response struct {
 	Token     string `json:"token"`
 }
 
-func Authorize(password string, host string, username string) error {
+func Authorize(password, host, username, caFile string) (Response, error) {
 	base, err := url.Parse(host)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return fmt.Errorf("invalid Beast server URL")
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil {
+		return Response{}, fmt.Errorf("Beast host must be a valid HTTPS URL")
 	}
-
-	httpClient := &http.Client{Timeout: 15 * time.Second}
-	res, err := httpClient.PostForm(base.JoinPath("auth", "login").String(), url.Values{
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		certificate, err := os.ReadFile(caFile)
+		if err != nil {
+			return Response{}, fmt.Errorf("read CA file: %w", err)
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(certificate) {
+			return Response{}, fmt.Errorf("CA file contains no certificates")
+		}
+		tlsConfig.RootCAs = roots
+	}
+	httpClient := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsConfig},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	endpoint := base.ResolveReference(&url.URL{Path: "auth/login"})
+	response, err := httpClient.PostForm(endpoint.String(), url.Values{
 		"username": {username},
 		"password": {password},
 	})
 	if err != nil {
-		return fmt.Errorf("request Beast token: %w", err)
+		return Response{}, fmt.Errorf("authorize request: %w", err)
 	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("Beast login returned %s", res.Status)
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxAuthorizeResponseBytes+1))
+	if err != nil {
+		return Response{}, fmt.Errorf("read authorize response: %w", err)
 	}
-
-	var response Response
-	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
-		return fmt.Errorf("decode Beast login response: %w", err)
+	if len(body) > maxAuthorizeResponseBytes {
+		return Response{}, fmt.Errorf("authorize response exceeds 1 MiB")
 	}
-	if response.Token == "" {
-		return fmt.Errorf("Beast login response did not contain a token")
+	if response.StatusCode != http.StatusOK {
+		return Response{}, fmt.Errorf("authorization failed with HTTP status %d", response.StatusCode)
 	}
 
-	fmt.Printf("\nThe response:\nToken \t: %v\nMessage\t: %v\n", response.Token, response.Message)
-	return nil
+	var result Response
+	if err := json.Unmarshal(body, &result); err != nil {
+		return Response{}, fmt.Errorf("parse authorize response: %w", err)
+	}
+	if result.Token == "" {
+		return Response{}, fmt.Errorf("authorize response did not contain a token")
+	}
+	return result, nil
 }

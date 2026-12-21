@@ -1,23 +1,14 @@
 package database
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io/ioutil"
-	"path/filepath"
 	"sort"
 	"strings"
-	"text/template"
 	"time"
-
-	"github.com/araddon/dateparse"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
-	tools "github.com/sdslabs/beastv4/templates"
-	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 
 	"gorm.io/gorm"
@@ -59,19 +50,18 @@ type Challenge struct {
 	AdditionalLinks    string `gorm:"type:text"`
 	Description        string `gorm:"type:text"`
 	Format             string `gorm:"not null"`
-	ContainerId        string `gorm:"size:64;unique"`
-	ImageId            string `gorm:"size:64;unique"`
+	ContainerId        string `gorm:"size:64;uniqueIndex:idx_challenges_active_container_id,where:container_id <> '' AND deleted_at IS NULL"`
+	ImageId            string `gorm:"size:64;uniqueIndex:idx_challenges_active_image_id,where:image_id <> '' AND deleted_at IS NULL"`
 	Status             string `gorm:"not null;default:'Undeployed'"`
 	DeploymentType     string `gorm:"not null;default:'standard_docker'"`
 	AuthorID           uint   `gorm:"not null"`
-	Author             User   `gorm:"foreignKey:AuthorID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT;"`
 	HealthCheck        uint   `gorm:"not null;default:1"`
 	Points             uint   `gorm:"default:0"`
 	MaxPoints          uint   `gorm:"default:0"`
 	MinPoints          uint   `gorm:"default:0"`
 	Ports              []Port
 	Tags               []*Tag  `gorm:"many2many:tag_challenges;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
-	Users              []*User `gorm:"many2many:user_challenges;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	Users              []*User `gorm:"many2many:challenge_maintainers;"`
 	ServerDeployed     string  `gorm:"type:varchar(64)"`
 	Instanced          bool    `gorm:"not null;default:false"`
 	InstanceExpiration int64   `gorm:"default:0"`
@@ -80,15 +70,20 @@ type Challenge struct {
 type UserChallenges struct {
 	ID        uint `gorm:"primaryKey"`
 	CreatedAt time.Time
-	User      User `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
-	UserID    uint
+	User      User `gorm:"foreignKey:UserID"`
+	UserID    uint `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
 
-	Challenge   Challenge `gorm:"foreignKey:ChallengeID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
-	ChallengeID uint
-	Tries       uint   `gorm:"not null;default:0"`
-	Solved      bool   `gorm:"not null;default:false;index"`
-	Flag        string `gorm:"type:text"`
-	Cheating    bool   `gorm:"not null;default:false"`
+	Challenge   Challenge `gorm:"foreignKey:ChallengeID"`
+	ChallengeID uint      `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
+	Tries       uint      `gorm:"not null;default:0"`
+	Solved      bool      `gorm:"not null;default:false;index"`
+	Flag        string    `gorm:"type:text"`
+	Cheating    bool      `gorm:"not null;default:false"`
+}
+
+type ChallengeMaintainer struct {
+	UserID      uint `gorm:"primaryKey"`
+	ChallengeID uint `gorm:"primaryKey"`
 }
 
 type ChallengeAttempt struct {
@@ -109,7 +104,7 @@ type UserLeaderboardResp struct {
 	TimeSeriesdata []TimeSeries `json:"timeSeriesData"`
 }
 type TimeSeries struct {
-	Timestamp time.Time `json:"timestamp" example:"2018-12-31T22:20:08.123+00:00"`
+	Timestamp time.Time `json:"timestamp" example:"2018-12-31T22:20:08"`
 	Score     uint      `json:"score" example:"750"`
 }
 
@@ -141,12 +136,6 @@ type DynamicFlag struct {
 // It returns an error if anything wrong happen during the
 // transaction.
 func CreateChallengeEntry(challenge *Challenge) error {
-	if err := utils.ValidateChallengeName(challenge.Name); err != nil {
-		return fmt.Errorf("invalid challenge name: %w", err)
-	}
-	if err := validateStoredContainerID(challenge.ContainerId, true); err != nil {
-		return fmt.Errorf("invalid container id: %w", err)
-	}
 
 	DBMux.Lock()
 	defer DBMux.Unlock()
@@ -169,27 +158,10 @@ func CreateChallengeEntry(challenge *Challenge) error {
 func QueryAllChallenges() ([]Challenge, error) {
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Preload("Ports").Preload("Tags").Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	return challenges, tx.Error
-}
-
-func QueryAllChallengesMetadata() ([]Challenge, error) {
-	var challenges []Challenge
-
-	DBMux.Lock()
-	defer DBMux.Unlock()
-
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Find(&challenges)
 
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -201,12 +173,16 @@ func QueryAllChallengesMetadata() ([]Challenge, error) {
 // Queries all the challenges entries where the column represented by key
 // have the value in value.
 func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
-	queryKey := fmt.Sprintf("%s = ?", key)
+	column, err := validatedQueryColumn(key, "id", "name", "status", "container_id")
+	if err != nil {
+		return nil, err
+	}
+	queryKey := fmt.Sprintf("%s = ?", column)
 
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Preload("Tags").Preload("Ports").Where(queryKey, value).Find(&challenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -220,30 +196,30 @@ func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
 	return challenges, nil
 }
 
-// QueryChallengeEntriesMetadata returns only selected columns: Name, ID, Tags, CreatedAt, Points, Difficulty, Instanced, InstanceExpiration, Status
-func QueryChallengeEntriesMetadata(key string, value string) ([]Challenge, error) {
-	queryKey := fmt.Sprintf("%s = ?", key)
+var ErrChallengeFilter = errors.New("unknown challenge filter")
 
+func QueryChallengeEntriesMetadata(filter, value string) ([]Challenge, error) {
+	switch filter {
+	case "", "name", "author", "score", "tag":
+	default:
+		return nil, ErrChallengeFilter
+	}
+	DBMux.RLock()
+	defer DBMux.RUnlock()
+	query := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status", "pre_reqs").Preload("Tags")
+	switch filter {
+	case "name":
+		query = query.Where("name = ?", value)
+	case "score":
+		query = query.Where("points = ?", value)
+	case "author":
+		query = query.Where("author_id IN (?)", Db.Model(&User{}).Select("id").Where("username = ?", value))
+	case "tag":
+		query = query.Where("id IN (?)", Db.Table("tag_challenges").Select("challenge_id").Joins("JOIN tags ON tags.id = tag_challenges.tag_id").Where("tags.tag_name = ? AND tags.deleted_at IS NULL", value))
+	}
 	var challenges []Challenge
-
-	DBMux.Lock()
-	defer DBMux.Unlock()
-
-	// Only select the required columns, but preload Tags for tag names
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Where(queryKey, value).
-		Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	if tx.Error != nil {
-		return challenges, tx.Error
-	}
-
-	return challenges, nil
+	err := query.Find(&challenges).Error
+	return challenges, err
 }
 
 // Queries all the challenges entries where the column matches
@@ -251,8 +227,8 @@ func QueryChallengeEntriesMap(whereMap map[string]interface{}) ([]Challenge, err
 
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Where(whereMap).Find(&challenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -269,25 +245,33 @@ func QueryChallengeEntriesMap(whereMap map[string]interface{}) ([]Challenge, err
 // Using the column value in key and value in value get the first
 // result of the query.
 func QueryFirstChallengeEntry(key string, value string) (Challenge, error) {
-	challenges, err := QueryChallengeEntries(key, value)
+	challenge, found, err := FindFirstChallengeEntry(key, value)
 	if err != nil {
 		return Challenge{}, err
 	}
+	if !found {
+		return Challenge{}, gorm.ErrRecordNotFound
+	}
+	return challenge, nil
+}
 
-	if len(challenges) == 0 {
-		return Challenge{}, nil
+func FindFirstChallengeEntry(key string, value string) (Challenge, bool, error) {
+	challenges, err := QueryChallengeEntries(key, value)
+	if err != nil {
+		return Challenge{}, false, err
 	}
 
-	return challenges[0], nil
+	if len(challenges) == 0 {
+		return Challenge{}, false, nil
+	}
+
+	return challenges[0], true, nil
 }
 
 // Check Pre Reqs Status
 func CheckPreReqsStatus(challenge Challenge, userID uint) (bool, error) {
 	// Split the PreReqs field to get the list of prerequisite challenge names
-	preReqChallengeNames := utils.SplitDelimited(challenge.PreReqs, core.DELIMITER)
-	if len(preReqChallengeNames) == 0 {
-		return true, nil
-	}
+	preReqChallengeNames := strings.Split(challenge.PreReqs, core.DELIMITER)
 
 	// Check if all prerequisite challenges are solved
 	for _, preReq := range preReqChallengeNames {
@@ -356,26 +340,6 @@ func UpdateUserChallengeTries(userID uint, challengeID uint) error {
 
 // Update an entry for the challenge in the Challenge table
 func UpdateChallenge(chall *Challenge, m map[string]interface{}) error {
-	for k, v := range m {
-		switch strings.ToLower(k) {
-		case "name":
-			name, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("invalid challenge name type")
-			}
-			if err := utils.ValidateChallengeName(name); err != nil {
-				return fmt.Errorf("invalid challenge name: %w", err)
-			}
-		case "containerid", "container_id":
-			cid, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("invalid container id type")
-			}
-			if err := validateStoredContainerID(cid, false); err != nil {
-				return fmt.Errorf("invalid container id: %w", err)
-			}
-		}
-	}
 
 	DBMux.Lock()
 	defer DBMux.Unlock()
@@ -390,17 +354,6 @@ func UpdateChallenge(chall *Challenge, m map[string]interface{}) error {
 // entry which includes the error in case the challenge already does not exist in the
 // database.
 func BatchUpdateChallenge(whereMap map[string]interface{}, chall Challenge) error {
-	if chall.Name != "" {
-		if err := utils.ValidateChallengeName(chall.Name); err != nil {
-			return fmt.Errorf("invalid challenge name: %w", err)
-		}
-	}
-	if chall.ContainerId != "" {
-		if err := validateStoredContainerID(chall.ContainerId, false); err != nil {
-			return fmt.Errorf("invalid container id: %w", err)
-		}
-	}
-
 	var challenge Challenge
 
 	DBMux.Lock()
@@ -425,8 +378,8 @@ func BatchUpdateChallenge(whereMap map[string]interface{}, chall Challenge) erro
 func GetRelatedTags(challenge *Challenge) ([]Tag, error) {
 	var tags []Tag
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	if err := Db.Model(challenge).Association("Tags").Find(&tags); err != nil {
 		return tags, err
@@ -439,8 +392,8 @@ func GetRelatedTags(challenge *Challenge) ([]Tag, error) {
 func GetRelatedUsers(challenge *Challenge) ([]User, error) {
 	var users []User
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	// Query users who have solved this challenge by checking the user_challenges table
 	if err := Db.Joins("JOIN user_challenges ON users.id = user_challenges.user_id").
@@ -461,8 +414,8 @@ func GetChallengeSolveInfo(challengeID uint, userID uint) (uint16, bool, error) 
 	}
 	var res result
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Raw(`
 		SELECT 
@@ -507,8 +460,8 @@ func DeleteChallengeEntry(challenge *Challenge) error {
 func QueryAllSubmissions() ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Find(&userChallenges)
 
@@ -522,8 +475,8 @@ func QueryAllSubmissions() ([]UserChallenges, error) {
 func QuerySubmissionsWithPagination(limit, offset int) ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Table("user_challenges").
 		Select("user_challenges.*").
@@ -545,8 +498,8 @@ func QuerySubmissionsWithPagination(limit, offset int) ([]UserChallenges, error)
 func QuerySubmissions(whereMap map[string]interface{}) ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Where(whereMap).Find(&userChallenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -560,7 +513,7 @@ func QuerySubmissions(whereMap map[string]interface{}) ([]UserChallenges, error)
 	return userChallenges, nil
 }
 
-func SaveChallengeSubmission(user_challenges *UserChallenges) error {
+func SaveFlagSubmission(user_challenges *UserChallenges) error {
 	DBMux.Lock()
 	defer DBMux.Unlock()
 
@@ -596,125 +549,6 @@ func SaveChallengeSubmission(user_challenges *UserChallenges) error {
 	return tx.Commit().Error
 }
 
-// hook after update of challenge
-func (challenge *Challenge) AfterUpdate(tx *gorm.DB) error {
-	if tx.Statement != nil && (tx.Statement.Changed("ContainerId") || tx.Statement.Changed("container_id")) {
-		var users []*User
-		if err := Db.Model(challenge).Association("Users").Find(&users); err == nil && len(users) > 0 {
-			go updateScripts(users)
-		}
-	}
-	return nil
-}
-
-// hook after create of challenge
-func (challenge *Challenge) AfterCreate(tx *gorm.DB) error {
-	var users []*User
-	if err := Db.Model(challenge).Association("Users").Find(&users); err == nil && len(users) > 0 {
-		go updateScripts(users)
-	}
-
-	return nil
-}
-
-// hook after deleting the challenge
-func (challenge *Challenge) AfterDelete(tx *gorm.DB) error {
-	var users []*User
-	if err := Db.Model(challenge).Association("Users").Find(&users); err == nil && len(users) > 0 {
-		go updateScripts(users)
-	}
-	return nil
-}
-
-type ScriptFile struct {
-	User       string
-	Challenges map[string]string
-}
-
-// updates users' script
-func updateScripts(users []*User) {
-	for _, user := range users {
-		go updateScript(user)
-	}
-}
-
-func validateStoredContainerID(containerID string, allowEmpty bool) error {
-	if containerID == "" {
-		if allowEmpty {
-			return nil
-		}
-		return fmt.Errorf("container id cannot be empty")
-	}
-	if strings.HasPrefix(containerID, core.CONTAINER_NA) {
-		if err := utils.ValidateChallengeName(containerID); err != nil {
-			return fmt.Errorf("invalid temporary container id %q: %w", containerID, err)
-		}
-		return nil
-	}
-	return utils.ValidateContainerID(containerID)
-}
-
-func renderSSHLoginScript(user *User, challs []Challenge) ([]byte, error) {
-	if user == nil {
-		return nil, fmt.Errorf("user cannot be nil")
-	}
-
-	mapOfChall := make(map[string]string)
-
-	for _, chall := range challs {
-		if err := utils.ValidateChallengeName(chall.Name); err != nil {
-			return nil, fmt.Errorf("refusing to render SSH script for invalid challenge name %q: %w", chall.Name, err)
-		}
-		if strings.HasPrefix(chall.ContainerId, core.CONTAINER_NA) {
-			continue
-		}
-		if err := utils.ValidateContainerID(chall.ContainerId); err != nil {
-			return nil, fmt.Errorf("refusing to render SSH script for challenge %q with invalid container id %q: %w", chall.Name, chall.ContainerId, err)
-		}
-		mapOfChall[chall.Name] = chall.ContainerId
-	}
-
-	safeUser := strings.NewReplacer("\r", "", "\n", "").Replace(user.Name)
-	data := ScriptFile{
-		User:       safeUser,
-		Challenges: mapOfChall,
-	}
-
-	var script bytes.Buffer
-	scriptTemplate, err := template.New("script").Parse(tools.SSH_LOGIN_SCRIPT_TEMPLATE)
-	if err != nil {
-		return nil, fmt.Errorf("error while parsing script template :: %s", err)
-	}
-
-	err = scriptTemplate.Execute(&script, data)
-	if err != nil {
-		return nil, fmt.Errorf("error while executing script template :: %s", err)
-	}
-
-	return script.Bytes(), nil
-}
-
-// updates user script
-func updateScript(user *User) error {
-
-	time.Sleep(3 * time.Second)
-
-	SHA256 := sha256.New()
-	SHA256.Write([]byte(user.Email))
-	scriptPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SCRIPTS_DIR, fmt.Sprintf("%x", SHA256.Sum(nil)))
-	challs, err := GetRelatedChallenges(user)
-	if err != nil {
-		return fmt.Errorf("error while getting related challenges : %v", err)
-	}
-
-	scriptBytes, err := renderSSHLoginScript(user, challs)
-	if err != nil {
-		return err
-	}
-
-	return ioutil.WriteFile(scriptPath, scriptBytes, 0755)
-}
-
 // Create a new entry in the DynamicFlag table
 func CreateDynamicFlagEntry(dynamicFlag *DynamicFlag) error {
 
@@ -739,8 +573,8 @@ func CreateDynamicFlagEntry(dynamicFlag *DynamicFlag) error {
 func QueryDynamicFlagEntries(whereMap map[string]interface{}) ([]DynamicFlag, error) {
 	var dynamicFlags []DynamicFlag
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	whereMap = normalizeDynamicFlagWhereMap(whereMap)
 	tx := Db.Where(whereMap).Find(&dynamicFlags)
@@ -828,8 +662,8 @@ func DeleteAllUserChallenges(challengeID uint) error {
 func QueryChallAttempts(chall_id uint64) ([]ChallengeAttempt, error) {
 	var attempts []ChallengeAttempt
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Table("user_challenges").
 		Select("user_challenges.id as id, user_challenges.user_id as user_id, users.username as username, user_challenges.created_at as solved_at, user_challenges.flag as flag, user_challenges.solved as correct, user_challenges.cheating as cheating").
@@ -849,8 +683,8 @@ func QueryChallAttempts(chall_id uint64) ([]ChallengeAttempt, error) {
 func QueryUserAttempts(user_id uint) ([]ChallengeAttempt, error) {
 	var attempts []ChallengeAttempt
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Table("user_challenges").
 		Select("user_challenges.id as id, user_challenges.user_id as user_id, user_challenges.challenge_id as challenge_id, user_challenges.created_at as solved_at, user_challenges.flag as flag, user_challenges.solved as correct, user_challenges.cheating as cheating").
@@ -867,24 +701,16 @@ func QueryUserAttempts(user_id uint) ([]ChallengeAttempt, error) {
 
 // timeElapsed returns the aggregation bucket for the given duration
 func timeElapsed() TimeAggBucket {
-	startStr := config.Cfg.CompetitionInfo.StartingTime
-	// The format is "16:31:23 UTC: +05:30, 03 February 2025, Monday"
-	// We'll parse only the part up to the date, ignoring the weekday
-	// e.g. "16:31:23 UTC: +05:30, 03 February 2025"
-	parts := strings.Split(startStr, ",")
-	if len(parts) < 2 {
-		log.Errorf("invalid StartingTime format: %s", startStr)
+	if config.Cfg == nil {
+		log.Error("cannot aggregate scores before config initialization")
 		return Between1MonthAnd1Year
 	}
-	startTimePart := strings.TrimSpace(parts[0])
-	startDatePart := strings.TrimSpace(parts[1])
-	startParseStr := startTimePart + ", " + startDatePart
-	start, err := dateparse.ParseLocal(startParseStr)
+	start, _, err := config.Cfg.CompetitionInfo.ParseWindow()
 	if err != nil {
-		log.Errorf("failed to parse StartingTime: %v", err)
+		log.Errorf("parse competition window for score aggregation: %v", err)
 		return Between1MonthAnd1Year
 	}
-	end := time.Now()
+	end := time.Now().In(start.Location())
 	diff := end.Sub(start)
 	minutes := diff.Minutes()
 	hours := diff.Hours()
@@ -979,8 +805,8 @@ func QueryTimeSeriesForTopUsers(topUserId []uint) []UserLeaderboardResp {
 		return results
 	}
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	type userChallengeRow struct {
 		UserID    uint

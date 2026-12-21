@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -42,5 +43,10 @@ func (d *DiscordNotificationProvider) SendNotification(nType NotificationType, m
 		return fmt.Errorf("Username and Channel required to send the notification.")
 	}
 
-	return d.Request.send()
+	payload, err := json.Marshal(d.PostPayload)
+	if err != nil {
+		return fmt.Errorf("Error while converting payload to JSON : %s", err)
+	}
+
+	return postWebhookJSON(d.Request.WebHookURL, payload)
 }

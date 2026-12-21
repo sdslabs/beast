@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,19 +9,20 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/database"
+	"gorm.io/gorm"
 )
 
 // Ban/Unban/Hide/Unhide a user based on his id and the action provided.
 // @Summary Ban/Unban/Hide/Unhide a user based on his id and the action provided.
 // @Description Ban/Unban/Hide/Unhide a user based on his user id. This operation can only be done by admins
 // @Tags admin
+// @Accept  json
 // @Produce json
-// @Param action path string true "Action to perform Ban/Unban/Hide/Unhide"
-// @Param id path string true "Id of user"
+// @Param action query string true "Action to perform Ban/Unban/Hide/Unhide"
+// @Param id query string true "Id of user"
 // @Success 200 {object} api.ChallengeStatusResp
 // @Failure 400 {object} api.HTTPPlainResp
 // @Failure 500 {object} api.HTTPPlainResp
-// @Security ApiKeyAuth
 // @Router /api/admin/users/{action}/{id} [post]
 func userActionHandler(c *gin.Context) {
 	action := c.Param("action")
@@ -55,14 +57,12 @@ func userActionHandler(c *gin.Context) {
 
 	user, err := database.QueryUserById(uint(parsedUserId))
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, HTTPPlainResp{Message: "User not found."})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, HTTPPlainResp{
 			Message: "DATABASE ERROR while processing the request.",
-		})
-		return
-	}
-	if user.ID == 0 {
-		c.JSON(http.StatusNotFound, HTTPPlainResp{
-			Message: "User not found",
 		})
 		return
 	}
@@ -75,7 +75,7 @@ func userActionHandler(c *gin.Context) {
 		return
 	}
 	if val, _ := database.IsFrozenScoreSet(); !val {
-		invalidatePublicLeaderboardCaches()
+		markLeaderboardCachesStale()
 	}
 	c.JSON(http.StatusOK, HTTPPlainResp{
 		Message: fmt.Sprintf("Successfully %sned the user with id %s", action, userId),

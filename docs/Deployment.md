@@ -1,11 +1,18 @@
 # Deployment
 
-Beast can deploy a challenge from a local directory, an uploaded archive, or a configured Git remote. Each challenge needs a matching directory name and `beast.toml`. See [challenge configuration](ChallConfig.md).
+Beast can deploy a validated local challenge directory or synchronize the `challenges/` tree from configured SSH Git remotes. Active remotes are treated as sources of trusted build code.
 
-- **Local** — use `beast challenge deploy --local-directory /path/to/challenge` or `POST /api/manage/deploy/local/` with `challenge_dir`.
-- **Git** — configure active `[[remote]]` entries. Store challenges under `challenges/<name>` in each repository. An administrator can request `POST /api/remote/sync`, then an author or administrator can request deployment by name. The `--periodic-sync` and `--auto-deploy` server flags enable the corresponding background workflows.
-- **Upload** — use `POST /api/manage/challenge/upload` with the challenge archive. See the Swagger reference for the upload fields.
+The deployment pipeline validates configuration and paths, copies regular files into private staging, builds a generated/custom image or constrained Compose project under resource limits, selects a worker, starts the runtime, records identifiers/ports transactionally, and publishes normalized static assets when configured.
 
-The API acknowledges queued work. Poll `GET /api/status/challenge/{name}` for the deployment state. For a shared container or Compose project, check `GET /api/info/challenge/{name}` for host and port details. For an instanced challenge, deploy its definition first and then call the instance API.
+Remote synchronization and startup fail when an active remote/worker is unavailable; Beast does not silently operate with incomplete capacity. Periodic synchronization is opt-in with `beast run --periodic-sync`, and the scheduler prevents overlapping runs of the same task.
 
-Undeploy stops the workload and keeps staged build artifacts. Redeploy uses a source directory or staged artifacts. Purge removes staged artifacts and the challenge's competition records. See the [CLI reference](cmdref/beast_challenge.md) for flags and syntax.
+Before production deployment:
+
+- review every setup script, Dockerfile, entrypoint, and Compose image as executable trusted code;
+- pin base images by digest where reproducibility is required;
+- keep flags/secrets out of Git and image layers, using validated file-backed environment values or runtime mechanisms;
+- enforce worker firewall rules around allocated port ranges;
+- terminate public challenge HTTP/TCP services appropriately and keep the Beast management API private over HTTPS;
+- verify backup and restore procedures independently of controller shutdown.
+
+Normal controller shutdown preserves deployed workloads. Use explicit challenge undeploy/purge operations when runtime removal is intended.

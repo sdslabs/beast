@@ -1,31 +1,25 @@
 # Examples
 
-Run `make test-examples` from the repository root to validate these configurations. Runtime tests require the images, host networking, and services used by each challenge.
+These directories demonstrate Beast challenge formats. They contain public test flags and intentionally weak sample services; run them only on disposable development workers.
 
-### Configuration file samples:
+- `static-chall`: static-only content.
+- `service`, `xinetd-service`: service challenges.
+- `web-php`, `web-php-mysql`: PHP with and without a database.
+- `bare-docker`: custom Dockerfile.
+- `compose-type`: constrained Compose deployment.
+- `instanced-service`, `instanced-compose`: per-user instances.
+- `simple`: Dockerfile-based bare environment.
 
-* [Beast global configuration sample](./example.config.toml)
-* [Beast static container authentication file](./.static.beast.htpasswd)
-
-### Sample Challenges 
-
-* [Simple Challenge - Bare](./simple)
-* [PHP Web challenge](./web-php)
-* [PHP Web challenge with MySQL](./web-php-mysql)
-* [Challenge with Static files only](./static-chall)
-* [xinetd Service challenge with custom xinetd config](./xinetd-service)
-* [Service challenge with xinetd Dockerfile](./service)
-* [A bare challenge using a custom Dockerfile path](./bare-docker)
-* [Docker compose challenge](./compose-type)
-* [Instanced service challenge](./instanced-service)
-* [Instanced Docker compose challenge](./instanced-compose)
-
-From the repository root, use an author or administrator token to deploy a challenge definition. Replace `<challenge_name>` with its directory name.
+Validate before deployment:
 
 ```bash
-curl -fsS -H "Authorization: Bearer $TOKEN" \
-	--data-urlencode "challenge_dir=$PWD/_examples/<challenge_name>" \
-  http://localhost:5005/api/manage/deploy/local/
+beast verify --local-directory "$PWD/_examples/service"
 ```
 
-Poll `GET /api/status/challenge/{name}` for the result. For a shared service, find the allocated host ports in `GET /api/info/challenge/{name}`. For an instanced challenge, spawn an instance after deploying its definition.
+Then deploy with the local CLI path:
+
+```bash
+beast challenge deploy --local-directory "$PWD/_examples/service"
+```
+
+Both commands load the operator's validated `$HOME/.beast/config.toml`. Local deployment is an administrator/controller-host workflow and still uses the configured Docker worker, resource ceilings, PostgreSQL, and Redis.

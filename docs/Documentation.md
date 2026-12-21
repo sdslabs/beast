@@ -1,13 +1,5 @@
-# Documentation index
+# Documentation map
 
-- [Getting started](GettingStarted.md)
-- [CLI and API usage](Usage.md)
-- [Setup and global configuration](Setup.md)
-- [Features](Features.md)
-- [Architecture](Architecture.md)
-- [Authentication](APIAuth.md)
-- [Challenge types](ChallTypes.md)
-- [Challenge configuration](ChallConfig.md)
-- [Sample challenges](SampleChallenges.md)
-- [Deployment](Deployment.md)
-- [CLI reference](cmdref/beast.md)
+Use [Setup](Setup.md) for installation and operator security, [Getting started](GettingStarted.md) for the first challenge, [Usage](Usage.md) for CLI/API operation, and [Challenge configuration](ChallConfig.md) for the strict schema.
+
+The [Architecture](Architecture.md) page documents state ownership and trust boundaries. The [command reference](cmdref/beast.md) is generated from the current binary. The running controller serves current Swagger API documentation at `/api/docs/index.html` over HTTPS.

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -15,6 +14,26 @@ type Queue struct {
 	InQueue   map[string]bool // A map which stores if the task related to some id is already in the queue
 
 	CompletionChannel chan bool
+	stopChannel       chan struct{}
+	stopOnce          sync.Once
+	workers           sync.WaitGroup
+	stopped           bool
+	errors            []error
+}
+
+func (q *Queue) RecordError(err error) {
+	if err == nil {
+		return
+	}
+	q.Mux.Lock()
+	defer q.Mux.Unlock()
+	q.errors = append(q.errors, err)
+}
+
+func (q *Queue) Errors() []error {
+	q.Mux.RLock()
+	defer q.Mux.RUnlock()
+	return append([]error(nil), q.errors...)
 }
 
 type Task struct {
@@ -23,115 +42,78 @@ type Task struct {
 }
 
 type Worker interface {
-	PerformTask(Task) *Task
+	PerformTask(Task) error
 }
 
 func (q *Queue) Push(w Task) error {
 	q.Mux.Lock()
+	defer q.Mux.Unlock()
+	if q.stopped {
+		return fmt.Errorf("queue is stopped")
+	}
 	if _, ex := q.InQueue[w.ID]; ex {
-		q.Mux.Unlock()
 		log.Warnf("The Task ID : %s is already in queue", w.ID)
 		return fmt.Errorf("The Task ID : %s is already in queue", w.ID)
 	}
 	q.InQueue[w.ID] = true
-	q.Mux.Unlock()
 	select {
 	case q.TaskQueue <- w:
 	default:
-		q.Mux.Lock()
 		delete(q.InQueue, w.ID)
-		q.Mux.Unlock()
 		return fmt.Errorf("Queue is full")
 	}
+	// TODO : get size of the queue
 	return nil
 }
 
 func (q *Queue) Pop(ID string) {
 	q.Mux.Lock()
 	delete(q.InQueue, ID)
-	shouldSignal := q.CompletionChannel != nil && len(q.InQueue) == 0
+	completed := q.CompletionChannel != nil && len(q.InQueue) == 0
 	q.Mux.Unlock()
-	if shouldSignal {
+	if completed {
 		select {
 		case q.CompletionChannel <- true:
 		default:
 		}
-	}
-}
-
-func (q *Queue) finishTask(id string, nextTask *Task) {
-	q.Mux.Lock()
-	delete(q.InQueue, id)
-	if nextTask != nil {
-		if _, ex := q.InQueue[nextTask.ID]; !ex {
-			q.InQueue[nextTask.ID] = true
-			select {
-			case q.TaskQueue <- *nextTask:
-			default:
-				delete(q.InQueue, nextTask.ID)
-				log.Warnf("Queue is full while re-enqueuing follow-up task %s", nextTask.ID)
-			}
-		}
-	}
-	shouldSignal := q.CompletionChannel != nil && len(q.InQueue) == 0
-	q.Mux.Unlock()
-	if shouldSignal {
-		select {
-		case q.CompletionChannel <- true:
-		default:
-		}
-	}
-}
-
-func (q *Queue) Pending() int {
-	q.Mux.RLock()
-	defer q.Mux.RUnlock()
-	return len(q.InQueue)
-}
-
-func (q *Queue) Drain(timeout time.Duration) bool {
-	if q == nil {
-		return true
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		if q.Pending() == 0 {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 func (q *Queue) Stop() {
-	if q == nil {
-		return
-	}
-	q.Mux.Lock()
-	ids := make([]string, 0, len(q.InQueue))
-	for id := range q.InQueue {
-		ids = append(ids, id)
-	}
-	q.Mux.Unlock()
+	q.stopOnce.Do(func() {
+		q.Mux.Lock()
+		q.stopped = true
+		close(q.stopChannel)
+		q.Mux.Unlock()
+		q.workers.Wait()
 
-	for _, id := range ids {
-		q.Pop(id)
-	}
+		q.Mux.Lock()
+		for id := range q.InQueue {
+			delete(q.InQueue, id)
+		}
+		q.Mux.Unlock()
+	})
 }
 
 func (q *Queue) startConcurrentWorker(i int, worker Worker) {
+	defer q.workers.Done()
 	for {
-		w := <-q.TaskQueue
-		newTask := worker.PerformTask(w)
-		q.finishTask(w.ID, newTask)
+		select {
+		case <-q.stopChannel:
+			return
+		case w := <-q.TaskQueue:
+			if err := worker.PerformTask(w); err != nil {
+				q.RecordError(fmt.Errorf("challenge %s: %w", w.ID, err))
+			}
+			q.Pop(w.ID)
+		}
 	}
 }
 
 func (q *Queue) StartWorkers(worker Worker) {
 	numCPUs := runtime.NumCPU()
 	log.Info("Total Workers: ", numCPUs)
+	q.workers.Add(numCPUs)
 	for i := 0; i < numCPUs; i++ {
 		go q.startConcurrentWorker(i, worker)
 	}
@@ -144,6 +126,7 @@ func InitQueue(maxQueueSize uint32, completionChannel chan bool) *Queue {
 		Mux:               sync.RWMutex{},
 		InQueue:           map[string]bool{},
 		CompletionChannel: completionChannel,
+		stopChannel:       make(chan struct{}),
 	}
 	return Q
 }

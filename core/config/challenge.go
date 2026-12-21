@@ -1,9 +1,15 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/mail"
+	"net/url"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/sdslabs/beastv4/core"
@@ -12,6 +18,13 @@ import (
 
 	log "github.com/sirupsen/logrus"
 )
+
+var challengeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+var environmentKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func IsValidChallengeName(name string) bool {
+	return challengeNamePattern.MatchString(name)
+}
 
 // This is the beast challenge config file structure
 // any other field specified in the file other than this structure
@@ -33,26 +46,24 @@ func (config *BeastChallengeConfig) PopulateDefaultValues() {
 }
 
 func (Author *Author) PopulateAuthor() {
-	Author.Name = "AuthorName"
-	Author.Email = "AuthorMail"
-	Author.SSHKey = "AuthorPubKey"
+	Author.Name = "Author Name"
+	Author.Email = "author@example.com"
 }
 
 func (Metadata *ChallengeMetadata) PopulateChallengeMetadata() {
-	Metadata.Name = "ChallengeName"
-	Metadata.Type = "ChallengeType"
+	Metadata.Name = "challenge-name"
+	Metadata.Type = core.STATIC_CHALLENGE_TYPE_NAME
 	Metadata.DynamicFlag = false
-	Metadata.Flag = "ChallengeFlag"
-	Metadata.Assets = []string{}
-	Metadata.Tags = []string{}
-	Metadata.PreReqs = []string{}
-	Metadata.AdditionalLinks = []string{}
+	Metadata.Flag = "flag{replace-me}"
+	Metadata.Difficulty = "medium"
+	Metadata.Points = 100
 }
 
 func (Env *ChallengeEnv) PopulateChallengeEnv() {
+
 	Env.Ports = []uint32{}
-	Env.StaticContentDir = ""
-	Env.DockerCtx = core.DEFAULT_DOCKER_FILE
+
+	Env.StaticContentDir = core.PUBLIC
 }
 
 func (config *BeastChallengeConfig) ValidateRequiredFields(challdir string) error {
@@ -69,10 +80,21 @@ func (config *BeastChallengeConfig) ValidateRequiredFields(challdir string) erro
 		return err
 	}
 
-	config.Resources.ValidateRequiredFields()
+	if err = config.Resources.ValidateRequiredFields(); err != nil {
+		return err
+	}
+	if config.Challenge.Env.DockerCompose != "" {
+		composePath, err := utils.ResolvePathWithin(challdir, config.Challenge.Env.DockerCompose)
+		if err != nil {
+			return err
+		}
+		if err := utils.ValidateComposeResources(composePath, config.Resources.Memory, config.Resources.PidsLimit, config.Resources.CPUsLimit); err != nil {
+			return fmt.Errorf("validate Compose resources: %w", err)
+		}
+	}
 
-	for i := range config.Maintainers {
-		err = config.Maintainers[i].ValidateRequiredFields()
+	for _, maintainer := range config.Maintainers {
+		err = maintainer.ValidateRequiredFields()
 		if err != nil {
 			log.Debugf("Error while validating `Maintainer`'s required fields : %s", err.Error())
 			return err
@@ -93,51 +115,21 @@ type Challenge struct {
 	Env      ChallengeEnv      `toml:"env"`
 }
 
-func (config *Challenge) validateAssets(challdir string) error {
-	assetRoot := challdir
-	staticDir := strings.TrimSpace(config.Env.StaticContentDir)
-	if staticDir != "" {
-		if filepath.IsAbs(staticDir) {
-			return fmt.Errorf("static content directory path should be relative to challenge directory root")
-		}
-		resolvedDir, err := utils.ResolvePathWithin(challdir, filepath.Clean(filepath.FromSlash(staticDir)))
-		if err != nil {
-			return fmt.Errorf("invalid static_dir %q: %w", config.Env.StaticContentDir, err)
-		}
-		if err := utils.ValidateDirExists(resolvedDir); err != nil {
-			return err
-		}
-		assetRoot = resolvedDir
-	}
-
-	for _, asset := range utils.CleanStringSlice(config.Metadata.Assets) {
-		cleanAsset := filepath.Clean(filepath.FromSlash(asset))
-		resolvedAsset, err := utils.ResolvePathWithin(assetRoot, cleanAsset)
-		if err != nil {
-			return fmt.Errorf("invalid asset %q in static_dir %q: %w", asset, config.Env.StaticContentDir, err)
-		}
-		if err := utils.ValidateFileExists(resolvedAsset); err != nil {
-			return fmt.Errorf("declared asset %q not found in static_dir %q: %w", asset, config.Env.StaticContentDir, err)
-		}
-	}
-	return nil
-}
-
 func (config *Challenge) ValidateRequiredFields(challdir string) error {
 	err, staticChall := config.Metadata.ValidateRequiredFields()
 	if err != nil {
 		log.Debugf("Error while validating `ChallengeMetadata`'s required fields : %s", err.Error())
 		return err
-	}
-
-	if err := config.validateAssets(challdir); err != nil {
-		log.Debugf("Error while validating challenge static_dir/assets : %s", err.Error())
-		return err
-	}
-
-	if staticChall {
-		log.Debugf("Challenge provided is a static challenge.")
-		return nil
+	} else if staticChall {
+		if config.Metadata.Instanced {
+			return errors.New("static challenges cannot be instanced")
+		}
+		if config.Env.StaticContentDir != "" {
+			if err := validateChallengeDir(challdir, config.Env.StaticContentDir, "static_dir"); err != nil {
+				return err
+			}
+		}
+		return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
 	}
 
 	err = config.Env.ValidateRequiredFields(config.Metadata.Type, challdir)
@@ -145,16 +137,7 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 		log.Debugf("Error while validating `ChallengeEnv`'s required fields : %s", err.Error())
 		return err
 	}
-
-	if config.Metadata.IsInstanced() && config.Env.DockerCompose != "" {
-		err = config.Env.ValidateInstancedComposeSSHContract(challdir)
-		if err != nil {
-			log.Debugf("Error while validating instanced Docker Compose SSH contract : %s", err.Error())
-			return err
-		}
-	}
-
-	return nil
+	return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
 }
 
 // This contains challenge meta data
@@ -163,7 +146,7 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 // # Required Fields
 // flag = "" # Flag for the challenge
 // name = "" # Name of the challenge
-// type = "" # Type of the challenge, one of - static, service, bare, web
+// type = "" # Type of the challenge, one of - Get available types from /api/info/types/available
 // description = "" # Descritption for the challenge.
 //
 // # Optional fields.
@@ -193,10 +176,6 @@ type ChallengeMetadata struct {
 	InstanceExpiration int64    `toml:"instance_expiration"`
 }
 
-func (config *ChallengeMetadata) IsInstanced() bool {
-	return config.Instanced
-}
-
 func (config *ChallengeMetadata) GetInstanceExpiration() int64 {
 	if config.InstanceExpiration > 0 {
 		return config.InstanceExpiration
@@ -210,11 +189,31 @@ func (config *ChallengeMetadata) GetInstanceExpiration() int64 {
 // In this validation returned boolean value represents if the challenge type is
 // static or not.
 func (config *ChallengeMetadata) ValidateRequiredFields() (error, bool) {
-	if err := utils.ValidateChallengeName(config.Name); err != nil {
-		return fmt.Errorf("invalid challenge name: %w", err), false
-	}
-	if config.Flag == "" && !config.DynamicFlag {
+	if config.Name == "" || (config.Flag == "" && !config.DynamicFlag) {
 		return fmt.Errorf("name and flag required for the challenge"), false
+	}
+	if !IsValidChallengeName(config.Name) {
+		return fmt.Errorf("challenge name must match %s", challengeNamePattern.String()), false
+	}
+	if config.MaxPoints > 0 && config.MinPoints > config.MaxPoints {
+		return fmt.Errorf("minPoints cannot exceed maxPoints"), false
+	}
+	if config.MaxPoints == 0 && config.Points > 0 && config.MinPoints > config.Points {
+		return fmt.Errorf("minPoints cannot exceed points when maxPoints is omitted"), false
+	}
+	if config.MaxPoints > 0 && config.Points > config.MaxPoints {
+		return fmt.Errorf("points cannot exceed maxPoints"), false
+	}
+	for _, prerequisite := range config.PreReqs {
+		if !challengeNamePattern.MatchString(prerequisite) {
+			return fmt.Errorf("invalid prerequisite challenge name %q", prerequisite), false
+		}
+	}
+	for _, link := range config.AdditionalLinks {
+		parsed, err := url.ParseRequestURI(link)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			return fmt.Errorf("invalid additional link %q", link), false
+		}
 	}
 
 	// Checks if fail solve limit is provided and is greater than 0
@@ -245,33 +244,37 @@ func (config *ChallengeMetadata) ValidateRequiredFields() (error, bool) {
 	return fmt.Errorf("not a valid challenge type : %s", config.Type), false
 }
 
-// This contains challenge specific properties which includes the following toml fields
-//
-// ```toml
-// # Ports to expose from the container for non-compose challenges.
-// ports = [0, 0]
-//
-// # A directory containing any of the static assets for the challenge, exposed by beast static endpoint.
-// static_dir = ""
-//
-// # Relative path to the challenge Dockerfile.
-// docker_context = ""
-//
-// # Relative path to the challenge Docker Compose file.
-// docker_compose = ""
-//
-// # Environment variables that can be used in the application code.
-// [[var]]
-//
-//	key = ""
-//	value = ""
-//
-// Type of traffic to expose through the port mapping provided.
-// traffic = "udp" / "tcp"
-// ```
+func (config *ChallengeMetadata) ValidateAssets(challengeDir, staticContentDir string) error {
+	if len(config.Assets) == 0 {
+		return nil
+	}
+	if staticContentDir == "" {
+		staticContentDir = "."
+	}
+	staticRoot, err := utils.ResolvePathWithin(challengeDir, staticContentDir)
+	if err != nil {
+		return fmt.Errorf("invalid static asset root: %w", err)
+	}
+	for _, asset := range config.Assets {
+		if !fs.ValidPath(asset) || asset == "." || strings.Contains(asset, core.DELIMITER) || strings.Contains(asset, `\`) {
+			return fmt.Errorf("invalid asset path %q: non-canonical or escapes root", asset)
+		}
+		assetPath, err := utils.ResolvePathWithin(staticRoot, asset)
+		if err != nil {
+			return fmt.Errorf("invalid challenge asset %q: %w", asset, err)
+		}
+		if err := utils.ValidateFileExists(assetPath); err != nil {
+			return fmt.Errorf("invalid challenge asset %q: %w", asset, err)
+		}
+	}
+	return nil
+}
+
 type ChallengeEnv struct {
 	Ports            []uint32         `toml:"ports"`
+	DefaultPort      uint32           `toml:"default_port"`
 	PortVariables    []string         `toml:"-"`
+	DefaultPortVar   string           `toml:"default_port_var"`
 	StaticContentDir string           `toml:"static_dir"`
 	DockerCtx        string           `toml:"docker_context"`
 	DockerCompose    string           `toml:"docker_compose"`
@@ -286,82 +289,71 @@ func (config *ChallengeEnv) TrafficType() cr.TrafficType {
 	return cr.TrafficType(config.Traffic)
 }
 
-// GetDefaultPort returns the default port used by the challenge from the challenge environment
-// configuration.
-func (config *ChallengeEnv) GetDefaultPort() uint32 {
-	ports := config.Ports
-	if len(ports) == 0 {
-		return 0
+// RestoreRuntime reloads defaults and derived ports from a validated stage
+// without requiring the worker's build context on the controller.
+func (config *BeastChallengeConfig) RestoreRuntime(dir string) error {
+	if err := config.Resources.ValidateRequiredFields(); err != nil {
+		return err
 	}
-
-	return ports[0]
+	env := &config.Challenge.Env
+	if env.DockerCompose != "" {
+		return env.loadStagedComposePorts(dir)
+	}
+	if env.DockerCtx == "" {
+		env.DockerCtx = core.DEFAULT_DOCKER_FILE
+	}
+	return env.ExtractPorts()
 }
 
-// ValidateRequiredFields validates required fields for the Challenge environment configuration.
-// Non-static challenges must provide either a Dockerfile (via docker_context or Dockerfile in
-// the challenge directory) or a docker_compose file.
-func (config *ChallengeEnv) ValidateRequiredFields(challType string, challdir string) error {
-	if staticDir := strings.TrimSpace(config.StaticContentDir); staticDir != "" {
-		if filepath.IsAbs(staticDir) {
-			return fmt.Errorf("static content directory path should be relative to challenge directory root")
-		}
-		resolvedDir, err := utils.ResolvePathWithin(challdir, filepath.Clean(filepath.FromSlash(staticDir)))
-		if err != nil {
-			return fmt.Errorf("invalid static_dir %q: %w", config.StaticContentDir, err)
-		}
-		if err := utils.ValidateDirExists(resolvedDir); err != nil {
+func validateChallengeFile(challengeDir, relativePath, field string) error {
+	resolvedPath, err := utils.ResolvePathWithin(challengeDir, relativePath)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", field, relativePath, err)
+	}
+	if err := utils.ValidateFileExists(resolvedPath); err != nil {
+		return fmt.Errorf("invalid %s %q: %w", field, relativePath, err)
+	}
+	return nil
+}
+
+func validateChallengeDir(challengeDir, relativePath, field string) error {
+	resolvedPath, err := utils.ResolvePathWithin(challengeDir, relativePath)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", field, relativePath, err)
+	}
+	if err := utils.ValidateDirExists(resolvedPath); err != nil {
+		return fmt.Errorf("invalid %s %q: %w", field, relativePath, err)
+	}
+	return nil
+}
+
+func (config *ChallengeEnv) ValidateRequiredFields(_ string, challdir string) error {
+	if config.StaticContentDir != "" {
+		if err := validateChallengeDir(challdir, config.StaticContentDir, "static_dir"); err != nil {
 			return err
 		}
 	}
-
 	if config.DockerCompose != "" {
-		if filepath.IsAbs(config.DockerCompose) {
-			return fmt.Errorf("docker_compose path should be relative to challenge directory root")
-		}
-		composePath, err := utils.ResolvePathWithin(challdir, config.DockerCompose)
-		if err != nil {
-			return fmt.Errorf("invalid docker_compose path %q: %w", config.DockerCompose, err)
-		}
-		if err := utils.ValidateFileExists(composePath); err != nil {
-			return fmt.Errorf("docker_compose file does not exist: %s", config.DockerCompose)
-		}
-
 		if config.DockerCtx != "" {
-			log.Warn("docker_context will be ignored when docker_compose is specified")
+			return errors.New("choose docker_context or docker_compose, not both")
 		}
-
-		if err := config.ExtractPortsCompose(challdir); err != nil {
-			return err
-		}
-		return nil
+		return config.ExtractPortsCompose(challdir)
 	}
-
 	if err := config.ExtractPorts(); err != nil {
 		return err
 	}
-
 	if config.DockerCtx == "" {
-		defaultDockerfile := filepath.Join(challdir, core.DEFAULT_DOCKER_FILE)
-		if err := utils.ValidateFileExists(defaultDockerfile); err != nil {
-			return fmt.Errorf("either docker_context (or a %s in challenge root) or docker_compose must be provided", core.DEFAULT_DOCKER_FILE)
-		}
 		config.DockerCtx = core.DEFAULT_DOCKER_FILE
-	} else {
-		if filepath.IsAbs(config.DockerCtx) {
-			return fmt.Errorf("docker_context path should be relative to challenge directory root")
-		}
-		dockerfilePath, err := utils.ResolvePathWithin(challdir, config.DockerCtx)
-		if err != nil {
-			return fmt.Errorf("invalid docker_context path %q: %w", config.DockerCtx, err)
-		}
-		if err := utils.ValidateFileExists(dockerfilePath); err != nil {
-			return fmt.Errorf("docker_context file does not exist: %s", config.DockerCtx)
-		}
 	}
-
+	if err := validateChallengeFile(challdir, config.DockerCtx, "docker_context"); err != nil {
+		return err
+	}
 	for _, env := range config.EnvironmentVars {
-		if env.Key == "" {
-			return fmt.Errorf("environment variable key cannot be empty")
+		if !environmentKeyPattern.MatchString(env.Key) {
+			return fmt.Errorf("invalid environment variable key %q", env.Key)
+		}
+		if err := validateChallengeFile(challdir, env.Value, "environment variable value"); err != nil {
+			return err
 		}
 	}
 
@@ -374,18 +366,28 @@ func (config *ChallengeEnv) ValidateRequiredFields(challType string, challdir st
 
 func (config *ChallengeEnv) ExtractPorts() error {
 	if config.DockerCompose == "" {
-		if len(config.Ports) == 0 {
+		if len(config.Ports) == 0 && config.DefaultPort == 0 {
 			return errors.New("some port is required to be specified by the challenge")
 		}
 		if len(config.Ports) > int(core.MAX_PORT_PER_CHALL) {
 			return fmt.Errorf("max ports allowed for challenge : %d given : %d", core.MAX_PORT_PER_CHALL, len(config.Ports))
 		}
-		seen := make(map[uint32]bool)
+		seen := make(map[uint32]bool, len(config.Ports))
 		for _, port := range config.Ports {
-			if port == 0 || port > 65535 || seen[port] {
-				return fmt.Errorf("invalid or duplicate container port %d", port)
+			if port == 0 || port > 65535 {
+				return fmt.Errorf("container port %d is outside 1-65535", port)
+			}
+			if seen[port] {
+				return fmt.Errorf("container port %d is duplicated", port)
 			}
 			seen[port] = true
+		}
+
+		if config.DefaultPort == 0 {
+			config.DefaultPort = config.Ports[0]
+			log.Warnf("default port is 0 for challenge with default port : %d", config.Ports[0])
+		} else if !seen[config.DefaultPort] {
+			return fmt.Errorf("default port %d was not found in assigned ports", config.DefaultPort)
 		}
 	}
 
@@ -394,45 +396,59 @@ func (config *ChallengeEnv) ExtractPorts() error {
 
 func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 	if config.DockerCompose != "" {
-		portVariables, err := utils.ExtractPortsFromCompose(filepath.Join(challdir, config.DockerCompose))
+		composePath, err := utils.ResolvePathWithin(challdir, config.DockerCompose)
 		if err != nil {
-			log.Warnf("failed to extract port variables from compose file with the following error : %s", err.Error())
+			return err
 		}
-		if len(portVariables) == 0 {
-			return errors.New("some port is required to be specified by the challenge")
+		portVariables, err := utils.ExtractPortsFromCompose(composePath)
+		if err != nil {
+			return fmt.Errorf("extract compose ports: %w", err)
 		}
-
-		if len(portVariables) > int(core.MAX_PORT_PER_CHALL) {
-			return fmt.Errorf("too many Compose ports: %d", len(portVariables))
-		}
-		config.PortVariables = portVariables
+		return config.setComposePorts(portVariables)
 	}
-
 	return nil
 }
 
-func (config *ChallengeEnv) ValidateInstancedComposeSSHContract(challdir string) error {
-	if config.DockerCompose == "" {
-		return nil
+func (config *ChallengeEnv) loadStagedComposePorts(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, "compose-ports.json"))
+	if err != nil {
+		return err
 	}
-	if len(config.PortVariables) == 0 {
-		return errors.New("no port variables found in docker_compose for instanced SSH challenge")
+	var portVariables []string
+	if err := json.Unmarshal(data, &portVariables); err != nil {
+		return err
 	}
-	return utils.ValidateInstancedComposeSSHContract(
-		filepath.Join(challdir, config.DockerCompose),
-		config.PortVariables[0],
-		core.HYDRA_NETWORK_NAME,
-		core.SSH_CONTAINER_COMPOSE,
-		core.SSH_PORT,
-	)
+	return config.setComposePorts(portVariables)
+}
+
+func (config *ChallengeEnv) setComposePorts(portVariables []string) error {
+	if len(portVariables) == 0 {
+		return errors.New("some port is required to be specified by the challenge")
+	}
+	if len(portVariables) > int(core.MAX_PORT_PER_CHALL) {
+		return fmt.Errorf("max ports allowed for challenge: %d given: %d", core.MAX_PORT_PER_CHALL, len(portVariables))
+	}
+	for i, name := range portVariables {
+		if !environmentKeyPattern.MatchString(name) || utils.StringInSlice(name, portVariables[:i]) {
+			return fmt.Errorf("invalid or duplicate Compose port variable %q", name)
+		}
+	}
+
+	config.PortVariables = portVariables
+	if config.DefaultPortVar == "" {
+		config.DefaultPortVar = config.PortVariables[0]
+		log.Warnf("default port variable is empty, settting it to %s", config.PortVariables[0])
+	}
+	if !utils.StringInSlice(config.DefaultPortVar, config.PortVariables) {
+		return fmt.Errorf("default port variable: %s was not found", config.DefaultPortVar)
+	}
+	return nil
 }
 
 // Metadata related to author of the challenge, this structure includes
 //
 //   - Name - Name of the author of the challenge
 //   - Email - Email of the author
-//   - SSHKey - Public SSH key for the challenge author, to give the access
-//     to the challenge container.
 //
 // ```toml
 // # Optional fields
@@ -440,28 +456,19 @@ func (config *ChallengeEnv) ValidateInstancedComposeSSHContract(challdir string)
 //
 // # Required Fields
 // email = ""
-// ssh_key = "" # Public ssh Key of the author.
 // ```
 type Author struct {
-	Name   string `toml:"name"`
-	Email  string `toml:"email"`
-	SSHKey string `toml:"ssh_key"`
+	Name  string `toml:"name"`
+	Email string `toml:"email"`
 }
 
 func (config *Author) ValidateRequiredFields() error {
-	config.Email = strings.TrimSpace(config.Email)
-	config.SSHKey = strings.TrimSpace(config.SSHKey)
-
-	if config.Email == "" || config.SSHKey == "" {
-		return errors.New("Challenge `email` and `ssh_key` are required")
+	if config.Email == "" {
+		return errors.New("challenge author email is required")
 	}
-
-	if err := utils.ValidateEmail(config.Email); err != nil {
-		return fmt.Errorf("invalid challenge author email: %w", err)
-	}
-
-	if err := utils.ValidateSSHPublicKey(config.SSHKey); err != nil {
-		return fmt.Errorf("invalid challenge author ssh_key: %w", err)
+	address, err := mail.ParseAddress(config.Email)
+	if err != nil || address.Address != config.Email {
+		return fmt.Errorf("invalid challenge author email %q", config.Email)
 	}
 
 	if config.Name == "" {
@@ -483,7 +490,10 @@ type Resources struct {
 	CPUsLimit float32 `toml:"cpuslimit"`
 }
 
-func (config *Resources) ValidateRequiredFields() {
+func (config *Resources) ValidateRequiredFields() error {
+	if Cfg == nil {
+		return errors.New("global configuration is not initialized")
+	}
 	if config.CPUShares <= 0 {
 		log.Debug("CPU shares not provided in configuration, using default.")
 		config.CPUShares = Cfg.CPUShares
@@ -503,4 +513,20 @@ func (config *Resources) ValidateRequiredFields() {
 		log.Debug("CPUsLimit not provided in configuration, using default.")
 		config.CPUsLimit = Cfg.CPUsLimit
 	}
+	if err := cr.ValidateResourceLimits(config.CPUShares, config.CPUsLimit, config.Memory, config.PidsLimit); err != nil {
+		return fmt.Errorf("invalid challenge resource limits: %w", err)
+	}
+	if config.CPUShares > Cfg.CPUShares {
+		return fmt.Errorf("cpu_shares %d exceeds global limit %d", config.CPUShares, Cfg.CPUShares)
+	}
+	if config.Memory > Cfg.Memory {
+		return fmt.Errorf("memory_limit %d exceeds global limit %d", config.Memory, Cfg.Memory)
+	}
+	if config.PidsLimit > Cfg.PidsLimit {
+		return fmt.Errorf("pids_limit %d exceeds global limit %d", config.PidsLimit, Cfg.PidsLimit)
+	}
+	if config.CPUsLimit > Cfg.CPUsLimit {
+		return fmt.Errorf("cpuslimit %.2f exceeds global limit %.2f", config.CPUsLimit, Cfg.CPUsLimit)
+	}
+	return nil
 }

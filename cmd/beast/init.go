@@ -5,22 +5,20 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"net"
+	"net/url"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
-	"strings"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/core"
+	coreCache "github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
-	"github.com/sdslabs/beastv4/core/database"
 	coreUtils "github.com/sdslabs/beastv4/core/utils"
-	"github.com/sdslabs/beastv4/pkg/cr"
 	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -37,10 +35,10 @@ func initDirectories() error {
 	log.Infoln("Creating beast directories...")
 
 	directories := []string{
+		core.BEAST_GLOBAL_DIR,
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_CACHE_DIR),
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_REMOTES_DIR),
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_UPLOADS_DIR),
-		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SCRIPTS_DIR),
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SECRETS_DIR),
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR),
 		filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_ASSETS_DIR, core.BEAST_LOGO_DIR),
@@ -48,8 +46,11 @@ func initDirectories() error {
 	}
 
 	for _, dir := range directories {
-		err := os.MkdirAll(dir, 0755)
+		err := os.MkdirAll(dir, 0700)
 		if err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
 	}
@@ -59,55 +60,27 @@ func initDirectories() error {
 
 func checkDockerDaemon() error {
 	log.Infoln("Checking docker daemon...")
-	if err := cr.PingDaemon(); err != nil {
-		return fmt.Errorf("connect to Docker daemon: %w", err)
+	output, err := utils.RunCommand(30*time.Second, nil, "docker", "info", "--format", "{{.ServerVersion}}")
+	if err != nil {
+		return fmt.Errorf("Docker daemon is unavailable: %w; output: %s", err, output)
 	}
 	return nil
 }
 
-func installAir() error {
-	if isNonInteractive() {
-		log.Infoln("Non-interactive mode: skipping air installation...")
-		return nil
+func beastRedisACLRules(password string, db uint32) []string {
+	return []string{
+		"reset", "on", ">" + password,
+		"~beast:*", "&" + coreCache.ExpiryChannel(db),
+		"+ping", "+select", "+client|setinfo",
+		"+get", "+set", "+del", "+expire", "+ttl", "+scan", "+exists",
+		"+incr", "+pexpire",
+		"+sadd", "+srem", "+smembers", "+sismember",
+		"+lpush", "+rpop", "+llen",
+		"+eval", "+multi", "+exec", "+discard", "+watch", "+unwatch",
+		"+psubscribe", "+punsubscribe",
+		"+config|get", "+config|set",
+		"+flushdb", "+psync", "+replconf",
 	}
-	log.Infoln("Installing air for live reloading...")
-
-	gopath, err := exec.Command("go", "env", "GOPATH").Output()
-	if err != nil {
-		log.Warnf("Could not determine GOPATH for air (%v); skipping", err)
-		return nil
-	}
-	binDir := filepath.Join(strings.TrimSpace(string(gopath)), "bin")
-	if _, err := os.Stat(filepath.Join(binDir, "air")); err == nil {
-		log.Infoln("Air is already installed, skipping...")
-		return nil
-	}
-
-	resp, err := http.Get("https://raw.githubusercontent.com/cosmtrek/air/master/install.sh")
-	if err != nil {
-		log.Warnf("Could not download air installer (%v); skipping", err)
-		return nil
-	}
-	defer resp.Body.Close()
-
-	install := "install.sh"
-	out, err := os.Create(install)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	defer os.Remove(install)
-
-	if _, err = io.Copy(out, resp.Body); err != nil {
-		return err
-	}
-
-	cmd := exec.Command("sh", install, "-b", binDir)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	return cmd.Run()
 }
 
 func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig) error {
@@ -126,15 +99,8 @@ func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig
 		}
 	}
 
-	if configuration.User == "" || configuration.User == "default" || configuration.Password == "" {
-		return fmt.Errorf("a dedicated Redis account and password are required")
-	}
-	_, err = cache.ACLSetUser(ctx, configuration.User, "reset", "on", ">"+configuration.Password,
-		"~beast:*", fmt.Sprintf("&__keyevent@%d__:expired", configuration.DB),
-		"+ping", "+select", "+client|setinfo", "+get", "+set", "+del", "+exists", "+expire", "+pexpire", "+ttl", "+scan",
-		"+sadd", "+srem", "+smembers", "+sismember", "+lpush", "+rpop", "+llen",
-		"+eval", "+multi", "+exec", "+discard", "+psubscribe", "+punsubscribe", "+config|get", "+config|set",
-		"+dump", "+pttl", "+restore", "+flushdb", "+psync", "+replconf").Result()
+	rules := beastRedisACLRules(configuration.Password, configuration.Db)
+	_, err = cache.ACLSetUser(ctx, configuration.User, rules...).Result()
 	if err != nil {
 		return err
 	}
@@ -142,16 +108,7 @@ func createBeastRedisUser(cache *redis.Client, configuration *config.RedisConfig
 
 	err = cache.Do(ctx, "acl", "save").Err()
 	if err != nil {
-		if strings.Contains(err.Error(), "not configured to use an ACL file") {
-			log.Warnln("Redis is not configured with an ACL file, falling back to CONFIG REWRITE to persist users...")
-			if rewriteErr := cache.Do(ctx, "config", "rewrite").Err(); rewriteErr != nil {
-				return fmt.Errorf("persist Redis service account: %w", rewriteErr)
-			} else {
-				log.Infoln("Successfully persisted ACL configuration via CONFIG REWRITE")
-			}
-		} else {
-			return fmt.Errorf("error while trying to save the acl file: %s", err.Error())
-		}
+		return fmt.Errorf("error while trying to save the acl file: %s", err.Error())
 	}
 
 	return nil
@@ -161,41 +118,35 @@ func initCache() error {
 	log.Infoln("Initializing cache...")
 
 	redisConfig := config.Cfg.RedisConf
-
-	// First check if cache is already accessible with the configured user
-	testCache := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", redisConfig.Host, redisConfig.Port),
-		Username: redisConfig.User,
-		Password: redisConfig.Password,
-	})
-	if _, pingErr := testCache.Ping(context.Background()).Result(); pingErr == nil {
-		log.Infoln("Successfully connected to Redis cache with configured beast user!")
-		testCache.Close()
-		return nil
+	tlsConfig, err := coreCache.NewTLSConfig(redisConfig.TLS, redisConfig.CAFile, redisConfig.ServerName, redisConfig.Host)
+	if err != nil {
+		return err
 	}
-	testCache.Close()
-
 	var cache *redis.Client
-	if redisConfig.DefaultPassword != "" {
+	if utils.PromptBinary("Do you use password authentication for the redis default user?") {
 		cache = redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%s", redisConfig.Host, redisConfig.Port),
-			Username: core.REDIS_DEFAULT_USER,
-			Password: redisConfig.DefaultPassword,
-		})
-	} else if !isNonInteractive() && utils.PromptBinary("Do you use password authentication for the redis default user?") {
-		cache = redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%s", redisConfig.Host, redisConfig.Port),
-			Username: core.REDIS_DEFAULT_USER,
-			Password: utils.PromptSecret("Enter default redis user password"),
+			Addr:         net.JoinHostPort(redisConfig.Host, redisConfig.Port),
+			Username:     core.REDIS_DEFAULT_USER,
+			Password:     utils.PromptSecret("Enter default redis user password"),
+			TLSConfig:    tlsConfig,
+			DialTimeout:  5 * time.Second,
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 5 * time.Second,
 		})
 	} else {
 		cache = redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%s", redisConfig.Host, redisConfig.Port),
-			Username: core.REDIS_DEFAULT_USER,
+			Addr:         net.JoinHostPort(redisConfig.Host, redisConfig.Port),
+			Username:     core.REDIS_DEFAULT_USER,
+			TLSConfig:    tlsConfig,
+			DialTimeout:  5 * time.Second,
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 5 * time.Second,
 		})
 	}
 
-	_, err := cache.Ping(context.Background()).Result()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = cache.Ping(ctx).Result()
 	if err != nil {
 		return fmt.Errorf("failed to connected to redis: %s", err.Error())
 	}
@@ -205,10 +156,8 @@ func initCache() error {
 }
 
 func createBeastDbUser(db *sql.DB, configuration *config.PsqlConfig) error {
-	if !isNonInteractive() {
-		if result := utils.PromptBinary("Create default beast postgres user?"); !result {
-			return errors.New("failed to create database")
-		}
+	if result := utils.PromptBinary("Create default beast postgres user?"); !result {
+		return errors.New("failed to create database")
 	}
 
 	_, err := db.Exec(fmt.Sprintf("CREATE USER %s WITH PASSWORD %s;", pq.QuoteIdentifier(configuration.User), utils.QuoteLiteral(configuration.Password)))
@@ -216,10 +165,8 @@ func createBeastDbUser(db *sql.DB, configuration *config.PsqlConfig) error {
 }
 
 func createBeastDatabase(db *sql.DB, configuration *config.PsqlConfig) error {
-	if !isNonInteractive() {
-		if result := utils.PromptBinary("Create default beast postgres database?"); !result {
-			return errors.New("failed to create database")
-		}
+	if result := utils.PromptBinary("Create default beast postgres database?"); !result {
+		return errors.New("failed to create database")
 	}
 
 	_, err := db.Exec(fmt.Sprintf("CREATE DATABASE %s", pq.QuoteIdentifier(configuration.Dbname)))
@@ -235,22 +182,33 @@ func dbUserCheck() (bool, error) {
 	return current.Username == core.POSTGRES_SUPER_USER, nil
 }
 
+func postgresAdminDSN(configuration config.PsqlConfig, password string) string {
+	dsn := &url.URL{
+		Scheme: "postgresql",
+		User:   url.UserPassword(core.POSTGRES_SUPER_USER, password),
+		Host:   net.JoinHostPort(configuration.Host, configuration.Port),
+		Path:   "postgres",
+	}
+	query := dsn.Query()
+	query.Set("sslmode", configuration.SslMode)
+	if configuration.SSLRootCert != "" {
+		query.Set("sslrootcert", configuration.SSLRootCert)
+	}
+	dsn.RawQuery = query.Encode()
+	return dsn.String()
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func initDb() error {
 	log.Infoln("Initializing database...")
-
 	configuration := config.Cfg.PsqlConf
-
-	// First check if database is already accessible with the configured user
-	testDsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		configuration.Host, configuration.Port, configuration.User, configuration.Password, configuration.Dbname, configuration.SslMode)
-	if testDb, err := sql.Open("pgx", testDsn); err == nil {
-		if pingErr := testDb.Ping(); pingErr == nil {
-			log.Infoln("Successfully connected to database with configured beast user!")
-			testDb.Close()
-			return nil
-		}
-		testDb.Close()
-	}
 
 	isPostgres, err := dbUserCheck()
 	if err != nil {
@@ -258,30 +216,24 @@ func initDb() error {
 	}
 
 	var db *sql.DB
-	if isPostgres {
+	if isPostgres && isLoopbackHost(configuration.Host) {
 		log.Infoln("Attempting to connect to postgres as postgres super user...")
 
-		dsn := fmt.Sprintf("host=%s port=%s user=%s dbname=%s sslmode=%s", configuration.Host, configuration.Port, "postgres", "postgres", "disable")
-		db, err = sql.Open("pgx", dsn)
+		db, err = sql.Open("pgx", "user=postgres dbname=postgres sslmode=disable")
 
 		if err != nil {
 			return err
 		}
 	} else {
-		log.Warnln("Current user is not postgres super user...")
-
-		if !isNonInteractive() && utils.PromptBinary("Do you use password authentication for the postgres super user?") {
-			password := utils.PromptSecret("Enter postgres super user password (leave blank if none):")
-
-			dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s", configuration.Host, configuration.Port, "postgres", password, "postgres", "disable")
-			db, err = sql.Open("pgx", dsn)
-
-			if err != nil {
-				return err
-			}
-		} else {
+		log.Warnln("A PostgreSQL superuser password is required for this connection...")
+		if !utils.PromptBinary("Connect using password authentication for the postgres superuser?") {
 			log.Errorln("Cannot continue with postgres setup... Please run this command as the postgres super user (preferred) or use password authentication.")
 			return errors.New("failed to initialize database")
+		}
+		password := utils.PromptSecret("Enter postgres superuser password:")
+		db, err = sql.Open("pgx", postgresAdminDSN(configuration, password))
+		if err != nil {
+			return err
 		}
 	}
 
@@ -327,12 +279,10 @@ func initDb() error {
 }
 
 func initAdmin() error {
-	if isNonInteractive() {
-		log.Infoln("Non-interactive mode: skipping admin user prompt")
-		return nil
-	}
 	if result := utils.PromptBinary("Create an administrative user for beast?"); result {
-		config.InitConfig()
+		if err := config.InitConfig(); err != nil {
+			return err
+		}
 
 		name := utils.PromptString("Enter admin name")
 		if name == "" {
@@ -350,22 +300,15 @@ func initAdmin() error {
 		}
 
 		password := utils.PromptSecret("Enter admin password")
-		if password == "" {
-			return errors.New("admin password is required")
+		confirmation := utils.PromptSecret("Confirm admin password")
+		if password != confirmation || len(password) < 12 || len(password) > 128 {
+			return errors.New("admin password confirmation must match and contain 12 to 128 bytes")
 		}
 
-		publicKeyPath, err := utils.PromptPublicKeyFile()
-		if err != nil {
+		if err := createAuthorAdminPrereq(); err != nil {
 			return err
 		}
-		if publicKeyPath == "" {
-			log.Warnln("No public key provided... proceeding without it")
-		}
-
-		database.Init()
-
-		createAuthorAdminPrereq()
-		if err := coreUtils.CreateAdminOrAuthor(name, username, email, publicKeyPath, password, "admin"); err != nil {
+		if err := coreUtils.CreateAdminOrAuthor(name, username, email, password, "admin"); err != nil {
 			return err
 		}
 	}
@@ -387,6 +330,9 @@ func runBeastBootsteps() error {
 	}
 
 	log.Infoln(fmt.Sprintf("Beast global config file initiliazed at %s", BEAST_GLOBAL_CONFIG))
+	if err := ensureLocalTLSCertificate(); err != nil {
+		return err
+	}
 
 	if err := checkDockerDaemon(); err != nil {
 		return err
@@ -394,13 +340,9 @@ func runBeastBootsteps() error {
 
 	log.Infoln("Verified Docker Daemon running")
 
-	if err := installAir(); err != nil {
+	if err := config.InitConfig(); err != nil {
 		return err
 	}
-
-	log.Infoln("Successfully installed air for live reloading...")
-
-	config.InitConfig()
 
 	if err := initCache(); err != nil {
 		return err
@@ -425,12 +367,13 @@ func runBeastBootsteps() error {
 
 var initCmd = &cobra.Command{
 	Use:   "init",
-	Short: "Set up Beast and check its dependencies",
-	Long:  "Creates the Beast configuration and verifies Docker, PostgreSQL, Redis, and administrative settings.",
+	Short: "Run Beast initial setup bootsetps.",
+	Long:  "Initializes Beast directories, configuration, TLS, Redis ACLs, PostgreSQL schema, and an optional administrator account.",
 
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := runBeastBootsteps(); err != nil {
-			return fmt.Errorf("initialize Beast: %w", err)
+			return fmt.Errorf("complete Beast bootsteps: %w", err)
 		}
 
 		log.Infoln(COLOR_GREEN + "Please run beast server by following command:-" + RESET)

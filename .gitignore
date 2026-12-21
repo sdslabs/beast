@@ -17,25 +17,3 @@ vendor/
 /api/docs/docs.go
 /api/docs/swagger/
 /docs/cmdref/
-
-# Environment files
-.env
-.env.*
-!sample.env
-
-# Redis credentials / ACL
-redis/users.acl
-redis/.users.acl
-
-# IDE
-.idea/
-
-# Build artifacts / binaries
-/beast
-/bin/
-
-# Local notes, agent skills, and accidental $HOME artifact
-/notes.md
-/skills/
-/$HOME/
-

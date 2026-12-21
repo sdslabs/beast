@@ -1,109 +1,47 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Detect if running inside a Docker container
-IN_CONTAINER=false
-[ -f /.dockerenv ] && IN_CONTAINER=true
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HYDRA_SETUP_SCRIPT="${SCRIPT_DIR}/scripts/provision/hydra-net-setup.sh"
+set -euo pipefail
+umask 077
 
-setup_hydra_net() {
-    if [ ! -f "$HYDRA_SETUP_SCRIPT" ]; then
-        echo -e "\e[31mHydra network setup script not found at $HYDRA_SETUP_SCRIPT"
-        exit 1
-    fi
-    echo -e "Setting up hydra-net..."
-    bash "$HYDRA_SETUP_SCRIPT"
-}
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+beast_dir=${BEAST_HOME:-"${HOME}/.beast"}
+config_file="${beast_dir}/config.toml"
 
-echo -e "Setting up sample environment for beast..."
+"${repo_dir}/scripts/installenv.sh"
 
-BEAST_HOME="$HOME"
-
-# Creating required directories
 mkdir -p \
-    "${BEAST_HOME}/.beast" \
-    "${BEAST_HOME}/.beast/assets/logo" \
-    "${BEAST_HOME}/.beast/assets/mailTemplates" \
-    "${BEAST_HOME}/.beast/remote" \
-    "${BEAST_HOME}/.beast/uploads" \
-    "${BEAST_HOME}/.beast/secrets" \
-    "${BEAST_HOME}/.beast/scripts" \
-    "${BEAST_HOME}/.beast/staging" \
-    "${BEAST_HOME}/.beast/cache" \
-    "${BEAST_HOME}/.beast/logs"
+  "${beast_dir}/assets/logo" \
+  "${beast_dir}/assets/mailTemplates" \
+  "${beast_dir}/backup/cache" \
+  "${beast_dir}/backup/db" \
+  "${beast_dir}/cache" \
+  "${beast_dir}/remote" \
+  "${beast_dir}/secrets" \
+  "${beast_dir}/staging" \
+  "${beast_dir}/uploads"
 
-# Creating placeholder authorized_keys and secret.key files if absent
-[ ! -f "${BEAST_HOME}/.beast/beast_authorized_keys" ] && touch "${BEAST_HOME}/.beast/beast_authorized_keys"
-[ ! -f "${BEAST_HOME}/.beast/secret.key" ]            && touch "${BEAST_HOME}/.beast/secret.key"
+created_config=false
+if [[ ! -e "${config_file}" ]]; then
+  cp "${repo_dir}/_examples/example.config.toml" "${config_file}"
+  chmod 0600 "${config_file}"
+  jwt_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+  postgres_password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+  redis_password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+  sed -i "s/CHANGE_ME_GENERATED_BY_SETUP/${jwt_secret}/" "${config_file}"
+  sed -i "0,/password = \"CHANGE_ME\"/s//password = \"${postgres_password}\"/" "${config_file}"
+  sed -i "0,/password = \"CHANGE_ME\"/s//password = \"${redis_password}\"/" "${config_file}"
+  created_config=true
+elif [[ -L "${config_file}" || $(stat -c '%a' "${config_file}") != 600 ]]; then
+  echo "existing config must be a regular file with mode 0600: ${config_file}" >&2
+  exit 1
+fi
 
-BEAST_GLOBAL_CONFIG="${BEAST_HOME}/.beast/config.toml"
-EXAMPLE_CONFIG_FILE="./_examples/example.config.toml"
+BEAST_OUTPUT=${BEAST_OUTPUT:-"$(go env GOPATH)/bin/beast"} make -C "${repo_dir}" build
 
-if [ -f "$BEAST_GLOBAL_CONFIG" ]; then
-    echo -e "Found $BEAST_GLOBAL_CONFIG"
+if [[ "${created_config}" == true ]]; then
+  echo "Created ${config_file} with unique JWT and datastore credentials."
+  echo "Before starting Beast, configure PostgreSQL, Redis, SMTP, and TLS certificate paths."
 else
-    if [ "$IN_CONTAINER" = true ]; then
-        echo -e "\e[31mconfig.toml not found at ${BEAST_GLOBAL_CONFIG}"
-        echo -e "\e[31mMount your config.toml to ${BEAST_GLOBAL_CONFIG} and retry."
-        exit 1
-    fi
-
-    if [ -f "$EXAMPLE_CONFIG_FILE" ]; then
-        echo -e "Copying example config file"
-        cp ./_examples/example.config.toml "$BEAST_GLOBAL_CONFIG"
-    else
-        echo -e '\e[93mCould not find example.config.toml'
-        echo -e 'Downloading example.config.toml'
-        wget https://raw.githubusercontent.com/sdslabs/beast/master/_examples/example.config.toml
-        cp ./example.config.toml "$BEAST_GLOBAL_CONFIG"
-        exit
-    fi
-    sed -i "s/vsts/$USER/g" "$BEAST_GLOBAL_CONFIG"
+  echo "Using existing ${config_file}."
 fi
-
-echo -e "Created .beast folder..."
-
-# ── Container path: binary already built, just start beast ───────────────────
-if [ "$IN_CONTAINER" = true ]; then
-    echo -e "Checking Docker socket..."
-    if [ ! -S /var/run/docker.sock ]; then
-        echo -e "\e[31mDocker socket not found at /var/run/docker.sock"
-        echo -e "\e[31mMount the host Docker socket and retry."
-        exit 1
-    fi
-    # Hydra firewall rules belong on the Docker host. Provision them on the
-    # host before deploying instanced Compose challenges.
-    echo -e "Docker socket available. Starting beast..."
-    BEAST_FLAGS="${BEAST_FLAGS:--v}"
-    echo -e "Running: beast run ${BEAST_FLAGS}"
-    exec beast run ${BEAST_FLAGS}
-fi
-
-# ── Local path: build then advise the user to run beast ──────────────────────
-echo -e "Building beast..."
-
-export GO111MODULES=on
-
-echo -e 'checking if docker is running...'
-if docker info >/dev/null 2>&1; then
-    echo -e "Docker is running."
-else
-    echo "Cannot connect to the Docker daemon." >&2
-    exit 1
-fi
-setup_hydra_net
-
-echo -e "Installing air for live reloading"
-curl -sSfL https://raw.githubusercontent.com/cosmtrek/air/master/install.sh | sh -s -- -b $(go env GOPATH)/bin
-
-echo -e "Building beast..."
-make build
-if [ $? -eq 0 ]; then
-    echo -e "\e[92mPlease run beast server by following command:-"
-    echo -e "******************"
-    echo -e "*  \e[5mbeast run -v  \e[25m*"
-    echo -e "******************"
-else
-    echo -e "\e[31mBeast build failed. Please check above errors"
-    exit 1
-fi
+echo "Beast binary: ${BEAST_OUTPUT:-$(go env GOPATH)/bin/beast}"

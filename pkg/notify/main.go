@@ -1,14 +1,10 @@
 package notify
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/sdslabs/beastv4/core/config"
 	log "github.com/sirupsen/logrus"
@@ -71,32 +67,13 @@ func NewNotifier(url *url.URL, ProviderType ProviderTypeEnum) Notifier {
 			},
 		}
 	case DiscordProvider:
+		discordURL := *url
+		discordURL.Path = strings.TrimSuffix(discordURL.Path, "/") + "/slack"
 		return &DiscordNotificationProvider{
 			Request{
-				WebHookURL: url.String() + "/slack",
+				WebHookURL: discordURL.String(),
 			},
 		}
-	}
-	return nil
-}
-
-func (req *Request) send() error {
-	payload, err := json.Marshal(req.PostPayload)
-	if err != nil {
-		return fmt.Errorf("encode webhook payload: %w", err)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	response, err := client.Post(req.WebHookURL, "application/json", bytes.NewReader(payload))
-	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-		return fmt.Errorf("deliver webhook notification: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("webhook returned %s", response.Status)
 	}
 	return nil
 }
@@ -112,15 +89,22 @@ func (req *Request) FillReqParams() error {
 
 func SendNotification(nType NotificationType, message string) error {
 	var errs []string
+	if len(message) > 16<<10 {
+		message = message[:16<<10]
+	}
 
 	for _, webhook := range config.Cfg.NotificationWebhooks {
 		if webhook.ServiceName != "" && webhook.URL != "" && webhook.Active {
+			if err := webhook.Validate(); err != nil {
+				errs = append(errs, fmt.Sprintf("invalid %s webhook configuration: %s", webhook.ServiceName, err))
+				continue
+			}
 			var provider ProviderTypeEnum
 
 			url, err := url.ParseRequestURI(webhook.URL)
 			if url == nil || err != nil {
 				log.Info("Invalid notification webhook URL")
-				errs = append(errs, fmt.Sprintf("invalid URL for %s webhook", webhook.ServiceName))
+				errs = append(errs, fmt.Sprintf("Invalid URL for notifier webhook %s", webhook.URL))
 				continue
 			}
 
@@ -156,5 +140,5 @@ func SendNotification(nType NotificationType, message string) error {
 		return nil
 	}
 
-	return fmt.Errorf(strings.Join(errs, "\n"))
+	return errors.New(strings.Join(errs, "\n"))
 }

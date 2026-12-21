@@ -1,10 +1,11 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,28 +18,23 @@ import (
 )
 
 var (
-	dynamicScoreWorkerOnce sync.Once
-	dynamicScoreNotify     = make(chan struct{}, 1)
-	dynamicScoreWorkerMu   sync.Mutex
+	dynamicScoreNotify = make(chan struct{}, 1)
 )
 
 // Verifies and creates an entry in the database for successful submission of flag for a challenge.
 // @Summary Verifies and creates an entry in the database for successful submission of flag for a challenge.
 // @Description Returns success or error response based on the flag submitted. Also, the flag will not be submitted if it was previously submitted
 // @Tags Submit
+// @Accept  json
 // @Produce json
-// @Param chall_id formData string true "ID of challenge"
+// @Param chall_id formData string true "Name of challenge"
 // @Param flag formData string true "Flag for the challenge"
-// @Success 200 {object} api.FlagSubmitResp
-// @Failure 400 {object} api.HTTPErrorResp
-// @Failure 401 {object} api.HTTPErrorResp
-// @Failure 500 {object} api.HTTPErrorResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
+// @Success 200 {object} api.ChallengeStatusResp
+// @Failure 400 {object} api.HTTPPlainResp
+// @Failure 401 {object} api.HTTPPlainResp
+// @Failure 500 {object} api.HTTPPlainResp
 // @Router /api/submit/challenge [post]
 func submitFlagHandler(c *gin.Context) {
-	startDynamicScoreWorker()
-
 	challId := c.PostForm("chall_id")
 	flag := c.PostForm("flag")
 	now := time.Now()
@@ -66,14 +62,7 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	username, err := resolveRequestUsername(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
-
+	user := c.MustGet("authenticatedUser").(database.User)
 	if challId == "" {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: "Id of the challenge is a required parameter to process request.",
@@ -88,23 +77,8 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil || user.ID == 0 {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
-
-	if user.Status == 1 {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Banned user",
-		})
-		return
-	}
-
 	parsedChallId, err := strconv.Atoi(challId)
-	if err != nil || parsedChallId <= 0 {
+	if err != nil {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: "Invalid challenge id.",
 		})
@@ -174,7 +148,6 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	isCheating := false
 	if challenge.DynamicFlag {
 		validFlags, err := database.QueryDynamicFlagEntries(map[string]interface{}{
 			"Name": challenge.Name,
@@ -202,8 +175,13 @@ func submitFlagHandler(c *gin.Context) {
 			return
 		}
 		if claim.Status == database.DynamicFlagClaimedByOtherUser {
-			subuser, _ := database.QueryUserById(claim.ClaimedByID)
-			msg := "User " + user.Username + " has submitted the flag " + flag + " for challenge " + challenge.Name + " which has already been claimed by user " + subuser.Username
+			claimedBy := fmt.Sprintf("ID %d", claim.ClaimedByID)
+			if subuser, lookupErr := database.QueryUserById(claim.ClaimedByID); lookupErr != nil {
+				log.Warnf("failed to resolve dynamic flag claimant %d: %v", claim.ClaimedByID, lookupErr)
+			} else {
+				claimedBy = subuser.Username
+			}
+			msg := fmt.Sprintf("User %s submitted a duplicate dynamic flag for challenge %s already claimed by user %s", user.Username, challenge.Name, claimedBy)
 			go notify.SendNotification(notify.Warning, msg)
 			if err := database.MarkSubmissionCheating(user.ID, challenge.ID, flag); err != nil {
 				log.Warnf("failed to mark duplicate dynamic flag submission as cheating: %v", err)
@@ -222,7 +200,8 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	wonSolveRace, err := database.MarkSubmissionSolved(user.ID, challenge.ID, flag, isCheating, now)
+	dynamic := config.Cfg.CompetitionInfo.DynamicScore
+	wonSolveRace, err := database.AwardSolve(user.ID, challenge.ID, flag, dynamic, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{
 			Error: "DATABASE ERROR while processing the request.",
@@ -237,24 +216,10 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	challengePoints := challenge.Points
-	if err := database.AwardUserScore(user.ID, int64(challengePoints)); err != nil {
-		c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-			Error: "DATABASE ERROR while processing the request.",
-		})
-		return
+	if dynamic {
+		notifyDynamicScoreWorker()
 	}
-
-	log.Debugf("Dynamic scoring is set to %t", config.Cfg.CompetitionInfo.DynamicScore)
-	if config.Cfg.CompetitionInfo.DynamicScore {
-		if err := database.MarkDynamicScoreDirty(challenge.ID, user.ID, now); err != nil {
-			log.Errorf("failed to mark dynamic score dirty for challenge %s: %v", challenge.Name, err)
-		} else {
-			notifyDynamicScoreWorker()
-		}
-	}
-
-	invalidateLeaderboardCaches()
+	markLeaderboardCachesStale()
 
 	c.JSON(http.StatusOK, FlagSubmitResp{
 		Message: "Your flag is correct",
@@ -271,22 +236,33 @@ func dynamicScore(maxPoints, minPoints, solvers uint) uint {
 	return uint(math.Round(float64(minPoints) + (float64(maxPoints)-float64(minPoints))/divisor))
 }
 
-func startDynamicScoreWorker() {
-	dynamicScoreWorkerOnce.Do(func() {
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
+func scoreAfterPointChange(currentScore, newPoints, oldPoints uint) uint {
+	score := int64(currentScore) + int64(newPoints) - int64(oldPoints)
+	if score < 0 {
+		return 0
+	}
+	return uint(score)
+}
 
-			for {
-				select {
-				case <-dynamicScoreNotify:
-					processDirtyDynamicScores()
-				case <-ticker.C:
-					processDirtyDynamicScores()
-				}
+func startDynamicScoreWorker(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-dynamicScoreNotify:
+				processDirtyDynamicScores()
+			case <-ticker.C:
+				processDirtyDynamicScores()
 			}
-		}()
-	})
+		}
+	}()
+	return done
 }
 
 func notifyDynamicScoreWorker() {
@@ -297,13 +273,6 @@ func notifyDynamicScoreWorker() {
 }
 
 func processDirtyDynamicScores() {
-	dynamicScoreWorkerMu.Lock()
-	defer dynamicScoreWorkerMu.Unlock()
-
-	if database.Db == nil || database.DBMux == nil {
-		return
-	}
-
 	dirtyScores, err := database.QueryDirtyDynamicScores(100)
 	if err != nil {
 		log.Errorf("failed to query dirty dynamic scores: %v", err)
@@ -331,7 +300,7 @@ func recomputeDynamicScore(dirty database.DynamicScoreDirty) error {
 	}
 
 	challenge := challs[0]
-	if challenge.MaxPoints == 0 {
+	if !challenge.DynamicFlag {
 		return nil
 	}
 
@@ -348,8 +317,32 @@ func recomputeDynamicScore(dirty database.DynamicScoreDirty) error {
 
 	if delta != 0 {
 		log.Debugf("By dynamic scoring the points of challenge %s are changed to %d from %d", challenge.Name, newPoints, challenge.Points)
-		invalidateLeaderboardCaches()
+		markLeaderboardCachesStale()
 	}
 
+	return nil
+}
+
+// updatePointsOfSolvers updates the points of solvers, whenever points of challenge changes
+func updatePointsOfSolvers(submissions []database.UserChallenges, newChallengePointsAfterSolve, oldChallengePointsBeforeSolve uint) error {
+	scoreChanged := false
+	for _, submission := range submissions {
+		user, err := database.QueryUserById(submission.UserID)
+		if err != nil {
+			return err
+		}
+		if user.Role == "contestant" {
+			newScore := scoreAfterPointChange(user.Score, newChallengePointsAfterSolve, oldChallengePointsBeforeSolve)
+			err = database.UpdateUser(&user, map[string]interface{}{"Score": newScore})
+			if err != nil {
+				return err
+			}
+			scoreChanged = true
+		}
+	}
+	// Mark cache stale if any user's score change could affect top 25
+	if scoreChanged {
+		markLeaderboardCachesStale()
+	}
 	return nil
 }

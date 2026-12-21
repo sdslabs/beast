@@ -1,20 +1,31 @@
 package main
 
 import (
-	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/sdslabs/beastv4/client"
+	"github.com/sdslabs/beastv4/utils"
 	"github.com/spf13/cobra"
 )
 
 var getAuthCmd = &cobra.Command{
 	Use:   "getauth",
-	Short: "Gets an auth token from the Beast server",
+	Short: "Gets an authentication token from the Beast server",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if Password == "" || Username == "" {
-			return errors.New("username and password are required")
+		if strings.TrimSpace(Username) == "" {
+			return fmt.Errorf("username is required")
 		}
-		return client.Authorize(Password, Host, Username)
+		password := utils.PromptSecret("Enter Beast password")
+		if password == "" {
+			return fmt.Errorf("password is required")
+		}
+		response, err := client.Authorize(password, Host, Username, AuthCAFile)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Token\t: %s\nMessage\t: %s\n", response.Token, response.Message)
+		return nil
 	},
 }

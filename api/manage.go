@@ -1,14 +1,17 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/gin-gonic/gin"
 	"github.com/sdslabs/beastv4/core"
 	cfg "github.com/sdslabs/beastv4/core/config"
@@ -20,17 +23,23 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	maxChallengeUploadBytes        int64 = 256 << 20
+	maxChallengeUploadRequestBytes       = maxChallengeUploadBytes + 1<<20
+)
+
+var challengeUploadMu sync.Mutex
+
 // Handles route related to manage all the challenges or the challenges related to a particular tag for current beast remote.
 // @Summary Handles challenge management actions for multiple challenges.
 // @Description Handles challenge management routes for multiple the challenges with actions which includes - DEPLOY, UNDEPLOY.
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param action path string true "Action for the challenge"
-// @Param tag formData string false "Tag for a group of challenges"
+// @Param action query string true "Action for the challenge"
+// @Param tag query string false "Tag for a group of challenges"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
 // @Router /api/manage/multiple/{action} [post]
 func manageMultipleChallengeHandlerTagBased(c *gin.Context) {
 	// If no tags are provided we by default we apply the action to all
@@ -41,7 +50,7 @@ func manageMultipleChallengeHandlerTagBased(c *gin.Context) {
 	// We are trying to get the username for the request from JWT claims here
 	// Since upto this point the request is already authorized, we use a default
 	// username if any error occurs while getting the username.
-	username, err := resolveRequestUsername(c)
+	username, err := coreUtils.GetUser(c.GetHeader("Authorization"))
 	if err != nil {
 		log.Warnf("Error while getting user from authorization header, using default user(since already authorized)")
 		username = core.DEFAULT_USER_NAME
@@ -85,23 +94,18 @@ func manageMultipleChallengeHandlerTagBased(c *gin.Context) {
 // @Summary Handles challenge management actions.
 // @Description Handles challenge management routes with actions which includes - DEPLOY, UNDEPLOY, PURGE.
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param name formData string true "Name of the challenge to be managed, here name is the unique identifier for challenge"
-// @Param action formData string true "Action for the challenge"
+// @Param name query string true "Name of the challenge to be managed, here name is the unique identifier for challenge"
+// @Param action query string true "Action for the challenge"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
-// @Security ApiKeyAuth
-// @Accept x-www-form-urlencoded,mpfd
 // @Router /api/manage/challenge/ [post]
 func manageChallengeHandler(c *gin.Context) {
-	identifier := strings.TrimSpace(c.PostForm("name"))
+	identifier := c.PostForm("name")
 	action := c.PostForm("action")
 	authorization := c.GetHeader("Authorization")
-
-	if err := utils.ValidateChallengeName(identifier); err != nil {
-		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: err.Error(),
-		})
+	if !authorizeChallengeManagement(c, identifier, action == core.MANAGE_ACTION_DEPLOY) {
 		return
 	}
 
@@ -130,7 +134,7 @@ func manageChallengeHandler(c *gin.Context) {
 	}
 
 	if action == core.MANAGE_ACTION_PURGE {
-		invalidateLeaderboardCaches()
+		markLeaderboardCachesStale()
 	}
 
 	respStr := fmt.Sprintf("Your action %s on challenge %s has been triggered, check stats.", action, identifier)
@@ -143,13 +147,12 @@ func manageChallengeHandler(c *gin.Context) {
 // @Summary Handles multiple challenge management actions.
 // @Description Handles challenge management routes with actions which includes - DEPLOY, UNDEPLOY, PURGE of multiple challenges.
 // @NameBased manage
+// @Accept  json
 // @Produce json
-// @Param names formData string true "Names of the challenges to be managed, separated by a comma"
-// @Param action formData string true "Action for the challenge"
+// @Param name query string true "Name of the challenge to be managed, here name is the unique identifier for challenges seperated by a comma"
+// @Param action query string true "Action for the challenge"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
 // @Router /api/manage/challenge/multiple/ [post]
 func manageMultipleChallengeHandlerNameBased(c *gin.Context) {
 	identifier := c.PostForm("names")
@@ -164,29 +167,7 @@ func manageMultipleChallengeHandlerNameBased(c *gin.Context) {
 		return
 	}
 
-	rawNames := strings.Split(identifier, ",")
-	names := make([]string, 0, len(rawNames))
-	for _, n := range rawNames {
-		n = strings.TrimSpace(n)
-		if n != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 {
-		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: "Challenge names cannot be empty",
-		})
-		return
-	}
-	for _, name := range names {
-		if err := utils.ValidateChallengeName(name); err != nil {
-			c.JSON(http.StatusBadRequest, HTTPPlainResp{
-				Message: fmt.Sprintf("Invalid challenge name %q: %s", name, err.Error()),
-			})
-			return
-		}
-	}
-
+	names := strings.Split(identifier, ",")
 	messages := make(map[string]string)
 	var respStr string
 	doesExist := make(map[string]bool)
@@ -214,7 +195,7 @@ func manageMultipleChallengeHandlerNameBased(c *gin.Context) {
 	}
 
 	if action == core.MANAGE_ACTION_PURGE {
-		invalidateLeaderboardCaches()
+		markLeaderboardCachesStale()
 	}
 
 	c.JSON(http.StatusOK, HTTPPlainMapResp{
@@ -226,13 +207,12 @@ func manageMultipleChallengeHandlerNameBased(c *gin.Context) {
 // @Summary Deploy a local challenge using the path provided in the post parameter
 // @Description Handles deployment of a challenge using the absolute directory path
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param challenge_dir formData string true "Challenge Directory"
+// @Param challenge_dir query string true "Challenge Directory"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
 // @Failure 406 {object} api.HTTPPlainResp
-// @Security ApiKeyAuth
-// @Accept x-www-form-urlencoded,mpfd
 // @Router /api/manage/deploy/local/ [post]
 func deployLocalChallengeHandler(c *gin.Context) {
 	action := core.MANAGE_ACTION_DEPLOY
@@ -245,9 +225,26 @@ func deployLocalChallengeHandler(c *gin.Context) {
 		})
 		return
 	}
+	if err := manager.ValidateChallengeConfig(challDir); err != nil {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
+		return
+	}
+	configuration, err := cfg.LoadChallengeConfig(filepath.Join(challDir, core.CHALLENGE_CONFIG_FILE_NAME))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "challenge configuration is invalid"})
+		return
+	}
+	user, ok := authenticatedManager(c)
+	if !ok {
+		return
+	}
+	if !userOwnsChallengeConfig(user, configuration) {
+		c.JSON(http.StatusForbidden, HTTPErrorResp{Error: "challenge management access denied"})
+		return
+	}
 
 	log.Info("In local deploy challenge Handler")
-	err := manager.DeployChallengePipeline(challDir)
+	err = manager.DeployChallengePipeline(challDir)
 	if msgs := manager.LogTransaction(strings.Split(challDir, "/")[len(strings.Split(challDir, "/"))-1], action, authorization); msgs != nil {
 		log.Warn("Error while saving transaction")
 	}
@@ -271,11 +268,11 @@ func deployLocalChallengeHandler(c *gin.Context) {
 // @Summary Handles route related to beast static content serving container, takes action as route parameter and perform that action
 // @Description Handles beast static content serving container routes.
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param action path string true "Action to apply on the beast static content provider"
+// @Param action query string true "Action to apply on the beast static content provider"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
-// @Security ApiKeyAuth
 // @Router /api/manage/static/{action} [post]
 func beastStaticContentHandler(c *gin.Context) {
 	action := c.Param("action")
@@ -290,14 +287,20 @@ func beastStaticContentHandler(c *gin.Context) {
 	// Deploy and Undeploy
 	switch action {
 	case core.MANAGE_ACTION_DEPLOY:
-		go manager.DeployStaticContentContainer()
+		if err := manager.DeployStaticContentContainer(); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPPlainResp{Message: err.Error()})
+			return
+		}
 		c.JSON(http.StatusOK, HTTPPlainResp{
-			Message: "Static container deploy started",
+			Message: "Static container deployed",
 		})
 		return
 
 	case core.MANAGE_ACTION_UNDEPLOY:
-		go manager.UndeployStaticContentContainer()
+		if err := manager.UndeployStaticContentContainer(); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPPlainResp{Message: err.Error()})
+			return
+		}
 		c.JSON(http.StatusOK, HTTPPlainResp{
 			Message: "Static content container undeploy started",
 		})
@@ -314,19 +317,15 @@ func beastStaticContentHandler(c *gin.Context) {
 // @Summary Commits the challenge container so that later the challenge image can be used deployment
 // @Description Commits the challenge container for later use
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param challenge formData string true "Name of the challenge to commit"
+// @Param challenge query string true "Name of the challenge to commit"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 500 {object} api.HTTPPlainResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
-// @Router /api/manage/commit/ [post]
+// @Router /api/manage/challenge/verify [post]
 func commitChallenge(c *gin.Context) {
 	challenge := c.PostForm("challenge")
-	if err := utils.ValidateChallengeName(challenge); err != nil {
-		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: err.Error(),
-		})
+	if !authorizeChallengeManagement(c, challenge, false) {
 		return
 	}
 
@@ -347,19 +346,15 @@ func commitChallenge(c *gin.Context) {
 // @Summary Validates the configuration of the challenge and tells if challenge can be deployed or not.
 // @Description Validates challenge configuration for deployment.
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param challenge formData string true "Name of the challenge to verify the deployment configuration for."
+// @Param challenge query string true "Name of the challenge to verify the deployment configuration for."
 // @Success 200 {object} api.HTTPPlainResp
-// @Failure 400 {object} api.HTTPErrorResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
-// @Router /api/manage/challenge/verify [post]
+// @Success 200 {object} api.HTTPErrorResp
+// @Router /api/manage/commit/ [post]
 func verifyHandler(c *gin.Context) {
 	challengeName := c.PostForm("challenge")
-	if err := utils.ValidateChallengeName(challengeName); err != nil {
-		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: err.Error(),
-		})
+	if !authorizeChallengeManagement(c, challengeName, true) {
 		return
 	}
 	challengeRemoteDir := coreUtils.GetChallengeDir(challengeName)
@@ -386,16 +381,16 @@ func verifyHandler(c *gin.Context) {
 // @Summary Schedule an action(deploy, undeploy, purge etc.) on a particular challenge
 // @Description Handles scheduleing of challenge action to executed at some later point of time
 // @Tags manage
+// @Accept  json
 // @Produce json
-// @Param action path string true "Action for the underlying challenge in context"
-// @Param challenge formData string false "The name of the challenge to schedule the action for."
-// @Param tag formData string false "Tag corresponding to challenges in context, optional if challenge name is provided"
-// @Param at formData string false "Timestamp at which the challenge should be scheduled should be a unix timestamp string."
-// @Param after formData string false "Time after which the action on the selector should be executed should be of duration format as in '1m20s' etc."
+// @Param Authorization header string true "Bearer"
+// @Param action query string true "Action for the underlying challenge in context"
+// @Param challenge query string false "The name of the challenge to schedule the action for."
+// @Param tags query string false "Tag corresponding to challenges in context, optional if challenge name is provided"
+// @Param at query string false "Timestamp at which the challenge should be scheduled should be a unix timestamp string."
+// @Param after query string false "Time after which the action on the selector should be executed should be of duration format as in '1m20s' etc."
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
-// @Accept x-www-form-urlencoded,mpfd
-// @Security ApiKeyAuth
 // @Router /api/manage/schedule/{action} [post]
 func manageScheduledAction(c *gin.Context) {
 	action := c.Param("action")
@@ -403,7 +398,7 @@ func manageScheduledAction(c *gin.Context) {
 	tag := c.PostForm("tag")
 
 	authorization := c.GetHeader("Authorization")
-	username, err := resolveRequestUsername(c)
+	username, err := coreUtils.GetUser(authorization)
 	if err != nil {
 		log.Warn("Error while getting user from authorization header, using default user(since already authorized)")
 		username = core.DEFAULT_USER_NAME
@@ -414,14 +409,6 @@ func manageScheduledAction(c *gin.Context) {
 			Message: "Action and a challenge selector like name or tag is required but not provided",
 		})
 		return
-	}
-	if challenge != "" {
-		if err := utils.ValidateChallengeName(challenge); err != nil {
-			c.JSON(http.StatusBadRequest, HTTPPlainResp{
-				Message: err.Error(),
-			})
-			return
-		}
 	}
 
 	at := c.PostForm("at")
@@ -465,12 +452,18 @@ func manageScheduledAction(c *gin.Context) {
 	if tag != "" {
 		manager.LogTransaction(fmt.Sprintf("TAG:%s", tag), "SCHEDULE::"+action, authorization)
 
-		BeastScheduler.ScheduleAfter(duration, manager.HandleTagRelatedChallenges, action, tag, username)
+		if err := BeastScheduler.ScheduleAfter(duration, manager.HandleTagRelatedChallenges, action, tag, username); err != nil {
+			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "failed to schedule challenge action"})
+			return
+		}
 		log.Infof("Scheduled %s for challenges with tag %s", action, tag)
 	} else {
 		manager.LogTransaction(challenge, "SCHEDULE::"+action, authorization)
 
-		BeastScheduler.ScheduleAfter(duration, actionHandler, challenge)
+		if err := BeastScheduler.ScheduleAfter(duration, actionHandler, challenge); err != nil {
+			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "failed to schedule challenge action"})
+			return
+		}
 		log.Infof("Scheduled %s for challenge %s", action, challenge)
 	}
 
@@ -484,50 +477,54 @@ func manageScheduledAction(c *gin.Context) {
 // @Description Handles the challenge management from a challenge in zip file. Currently prepare the zip file
 // by running `zip -r chall_dir.zip *` inside the chall_dir.
 // @Tags manage
+// @Accept  json
 // @Produce json
 // @Param file formData file true ".zip file to be uploaded to fetch challenge info"
 // @Success 200 {object} api.ChallengePreviewResp
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
-// @Accept mpfd
-// @Security ApiKeyAuth
 // @Router /api/manage/challenge/upload [post]
 func manageUploadHandler(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxChallengeUploadRequestBytes)
 	file, err := c.FormFile("file")
 
-	// The file cannot be received.
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: "no file received from user",
-		})
-		return
-	}
-
-	if err = utils.CreateIfNotExistDir(core.BEAST_TEMP_DIR); err != nil {
-		if err := os.MkdirAll(core.BEAST_TEMP_DIR, 0755); err != nil {
-			c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-				Error: fmt.Sprintf("Could not create dir %s: %s", core.BEAST_TEMP_DIR, err),
-			})
-			return
+		status := http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			status = http.StatusRequestEntityTooLarge
 		}
-	}
-
-	zipContextPath := filepath.Join(core.BEAST_TEMP_DIR, filepath.Base(file.Filename))
-
-	// The file is received, save it
-	if err := c.SaveUploadedFile(file, zipContextPath); err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, HTTPErrorResp{
-			Error: fmt.Sprintf("Unable to save file: %s", err),
+		c.AbortWithStatusJSON(status, HTTPPlainResp{
+			Message: "a ZIP challenge archive is required",
 		})
 		return
 	}
+	archiveName, err := challengeArchiveFilename(file.Filename)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
+		return
+	}
 
-	// Extract and show from zip and return response
-	tempStageDir, err := manager.UnzipChallengeFolder(zipContextPath, core.BEAST_TEMP_DIR)
+	tempRoot, err := os.MkdirTemp("", "beast-upload-")
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, HTTPErrorResp{
+			Error: fmt.Sprintf("Unable to create upload staging directory: %s", err),
+		})
+		return
+	}
+	defer os.RemoveAll(tempRoot)
 
-	// log.Debug("The dir is ",tempStageDir)
+	zipContextPath := filepath.Join(tempRoot, archiveName)
+	if err := saveChallengeArchive(file, zipContextPath); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errChallengeUploadTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		c.AbortWithStatusJSON(status, HTTPErrorResp{Error: err.Error()})
+		return
+	}
 
-	// The file cannot be successfully un-zipped or the resultant was a malformed directory
+	tempStageDir, err := manager.UnzipChallengeFolder(zipContextPath, tempRoot)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: fmt.Sprintf("The unzip process failed or the ZIP was unacceptable: %s", err),
@@ -535,81 +532,144 @@ func manageUploadHandler(c *gin.Context) {
 		return
 	}
 
-	err = manager.ValidateChallengeConfig(tempStageDir)
-	if err != nil {
+	if err := manager.ValidateChallengeConfig(tempStageDir); err != nil {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: err.Error(),
 		})
 		return
 	}
 
-	challengeUploadDirectory := filepath.Join(
-		core.BEAST_GLOBAL_DIR,
-		core.BEAST_UPLOADS_DIR,
-		strings.TrimSuffix(file.Filename, filepath.Ext(file.Filename)),
-	)
-
-	if err = manager.CopyDir(tempStageDir, challengeUploadDirectory); err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, HTTPErrorResp{
-			Error: fmt.Sprintf("Unable to move challenge directory: %s", err),
-		})
-		return
-	}
-
-	challengeName := filepath.Base(challengeUploadDirectory)
-	configFile := filepath.Join(challengeUploadDirectory, core.CHALLENGE_CONFIG_FILE_NAME)
-
-	var config cfg.BeastChallengeConfig
-	_, err = toml.DecodeFile(configFile, &config)
+	configFile := filepath.Join(tempStageDir, core.CHALLENGE_CONFIG_FILE_NAME)
+	config, err := cfg.LoadChallengeConfig(configFile)
 	if err != nil {
-		log.Errorf("Error while loading beast config for challenge %s : %s", challengeName, err)
+		log.Errorf("Error while loading uploaded challenge config: %s", err)
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
-			Error: fmt.Sprintf("CONFIG ERROR: %s : %s", challengeName, err),
+			Error: fmt.Sprintf("CONFIG ERROR: %s", err),
 		})
 		return
 	}
-
-	tags := utils.CleanStringSlice(config.Challenge.Metadata.Tags)
-	assets := utils.CleanStringSlice(config.Challenge.Metadata.Assets)
-	additionalLinks := utils.CleanStringSlice(config.Challenge.Metadata.AdditionalLinks)
-	preReqs := utils.CleanStringSlice(config.Challenge.Metadata.PreReqs)
-	ports := config.Challenge.Env.Ports
-	if ports == nil {
-		ports = []uint32{}
+	user, ok := authenticatedManager(c)
+	if !ok {
+		return
+	}
+	if !userOwnsChallengeConfig(user, config) {
+		c.AbortWithStatusJSON(http.StatusForbidden, HTTPErrorResp{Error: "challenge management access denied"})
+		return
+	}
+	if err := persistUploadedChallenge(tempStageDir, config.Challenge.Metadata.Name); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, os.ErrExist) {
+			status = http.StatusConflict
+		}
+		c.AbortWithStatusJSON(status, HTTPErrorResp{
+			Error: fmt.Sprintf("Unable to store challenge: %s", err),
+		})
+		return
 	}
 
 	c.JSON(http.StatusOK, ChallengePreviewResp{
 		Name:            config.Challenge.Metadata.Name,
 		Category:        config.Challenge.Metadata.Type,
-		Tags:            tags,
-		Assets:          assets,
-		AdditionalLinks: additionalLinks,
-		Ports:           ports,
-		PreReqs:         preReqs,
+		Tags:            config.Challenge.Metadata.Tags,
+		Assets:          config.Challenge.Metadata.Assets,
+		AdditionalLinks: config.Challenge.Metadata.AdditionalLinks,
+		Ports:           config.Challenge.Env.Ports,
+		PreReqs:         config.Challenge.Metadata.PreReqs,
 		Desc:            config.Challenge.Metadata.Description,
 		Points:          config.Challenge.Metadata.Points,
 	})
 }
 
-// @Summary Validate a challenge flag as a manager
+var errChallengeUploadTooLarge = errors.New("challenge archive exceeds the 256 MiB limit")
+
+func challengeArchiveFilename(name string) (string, error) {
+	if name == "" || name != filepath.Base(name) || strings.Contains(name, `\`) {
+		return "", fmt.Errorf("invalid challenge archive filename")
+	}
+	if !strings.EqualFold(filepath.Ext(name), ".zip") || strings.TrimSuffix(name, filepath.Ext(name)) == "" {
+		return "", fmt.Errorf("challenge archive must have a non-empty .zip filename")
+	}
+	return name, nil
+}
+
+func saveChallengeArchive(header *multipart.FileHeader, destination string) error {
+	if header.Size < 0 || header.Size > maxChallengeUploadBytes {
+		return errChallengeUploadTooLarge
+	}
+	source, err := header.Open()
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+
+	target, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	written, copyErr := io.Copy(target, io.LimitReader(source, maxChallengeUploadBytes+1))
+	closeErr := target.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if written > maxChallengeUploadBytes {
+		return errChallengeUploadTooLarge
+	}
+	return nil
+}
+
+func persistUploadedChallenge(source, challengeName string) error {
+	uploadsRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_UPLOADS_DIR)
+	if err := os.MkdirAll(uploadsRoot, 0700); err != nil {
+		return err
+	}
+	rootInfo, err := os.Lstat(uploadsRoot)
+	if err != nil {
+		return err
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("uploads root is not a regular directory")
+	}
+	if err := os.Chmod(uploadsRoot, 0700); err != nil {
+		return err
+	}
+
+	stageRoot, err := os.MkdirTemp(uploadsRoot, ".upload-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageRoot)
+	stagedChallenge := filepath.Join(stageRoot, challengeName)
+	if err := manager.CopyDir(source, stagedChallenge); err != nil {
+		return err
+	}
+
+	challengeUploadMu.Lock()
+	defer challengeUploadMu.Unlock()
+	destination := filepath.Join(uploadsRoot, challengeName)
+	if _, err := os.Lstat(destination); err == nil {
+		return fmt.Errorf("challenge %q is already uploaded: %w", challengeName, os.ErrExist)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(stagedChallenge, destination)
+}
+
+// @Summary Validate a configured challenge flag as its manager
 // @Tags manage
-// @Accept x-www-form-urlencoded,mpfd
 // @Produce json
-// @Security ApiKeyAuth
 // @Param challenge_name formData string true "Challenge name"
 // @Param flag formData string true "Flag to validate"
+// @Security ApiKeyAuth
 // @Success 200 {object} api.HTTPPlainResp
-// @Failure 400 {object} api.HTTPPlainResp
+// @Failure 403 {object} api.HTTPErrorResp
 // @Router /api/manage/challenge/validateflag [post]
 func validateFlagHandler(c *gin.Context) {
 	flag := c.PostForm("flag")
 	challenge_name := c.PostForm("challenge_name")
-	authorization := c.GetHeader("Authorization")
-
-	if err := utils.ValidateChallengeName(challenge_name); err != nil {
-		c.JSON(http.StatusBadRequest, HTTPPlainResp{
-			Message: err.Error(),
-		})
+	if !authorizeChallengeManagement(c, challenge_name, false) {
 		return
 	}
 
@@ -628,7 +688,7 @@ func validateFlagHandler(c *gin.Context) {
 		return
 	}
 
-	if msgs := manager.LogTransaction(challenge_name, "VALIDATE_FLAG: "+flag, authorization); msgs != nil {
+	if msgs := manager.LogTransaction(challenge_name, "VALIDATE_FLAG", c.GetHeader("Authorization")); msgs != nil {
 		log.Warn("Error while saving transaction")
 	}
 

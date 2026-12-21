@@ -2,18 +2,17 @@ package cache
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/utils"
@@ -21,76 +20,93 @@ import (
 )
 
 var (
-	CacheMutex *sync.Mutex
+	CacheMutex *sync.RWMutex
 	Cache      *redis.Client
-	cacheError error
 )
 
-var (
-	cacheConfig Config
-)
+var cacheConfig RedisConfig
 
-type Config struct {
-	RedisConfig RedisConfig `toml:"redis_config"`
-}
 type RedisConfig struct {
-	User            string `toml:"user"`
-	Password        string `toml:"password"`
-	DefaultPassword string `toml:"default_password"`
-	Host            string `toml:"host"`
-	Port            string `toml:"port"`
-	DB              int    `toml:"db"`
+	User       string
+	Password   string
+	Host       string
+	Port       string
+	DB         uint32
+	TLS        bool
+	CAFile     string
+	ServerName string
 }
 
-func (rc *RedisConfig) applyEnvOverrides() {
-	utils.LoadEnvFile()
-	if val := os.Getenv("REDIS_USER"); val != "" {
-		rc.User = val
-	}
-	if val := os.Getenv("REDIS_PASSWORD"); val != "" {
-		rc.Password = val
-	}
-	if val := os.Getenv("REDIS_DEFAULT_PASSWORD"); val != "" {
-		rc.DefaultPassword = val
-	}
-	if val := os.Getenv("REDIS_HOST"); val != "" {
-		rc.Host = val
-	}
-	if val := os.Getenv("REDIS_PORT"); val != "" {
-		rc.Port = val
-	}
-	if val := os.Getenv("REDIS_DB"); val != "" {
-		if dbVal, err := strconv.Atoi(val); err == nil {
-			rc.DB = dbVal
-		}
-	}
+func Configure(user, password, host, port string, db uint32, tlsEnabled bool, caFile, serverName string) {
+	cacheConfig = RedisConfig{User: user, Password: password, Host: host, Port: port, DB: db, TLS: tlsEnabled, CAFile: caFile, ServerName: serverName}
 }
 
-// Db config is loaded separately here for temp use because init() function is
-// called during initialization of package.
-// It is also loaded during db backup/reset
-func LoadCacheConfig() {
-	if _, err := toml.DecodeFile(filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_CONFIG_FILE_NAME), &cacheConfig); err != nil {
-		log.Fatalf("Error loading TOML file: %v", err)
+func LoadCacheConfig() error {
+	if cacheConfig.Host == "" || cacheConfig.Port == "" || cacheConfig.Password == "" {
+		return fmt.Errorf("cache is not configured")
 	}
-	cacheConfig.RedisConfig.applyEnvOverrides()
+	return nil
+}
+
+func redisAddress(config RedisConfig) string {
+	return net.JoinHostPort(config.Host, config.Port)
+}
+
+func NewTLSConfig(enabled bool, caFile, serverName, host string) (*tls.Config, error) {
+	if !enabled {
+		return nil, nil
+	}
+	if serverName == "" {
+		serverName = host
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
+	if caFile == "" {
+		return tlsConfig, nil
+	}
+	certificate, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read Redis CA file: %w", err)
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM(certificate) {
+		return nil, fmt.Errorf("Redis CA file contains no certificates")
+	}
+	tlsConfig.RootCAs = roots
+	return tlsConfig, nil
 }
 
 // Connect redis
 func ConnectCache() error {
-	LoadCacheConfig()
-	Cache = redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", cacheConfig.RedisConfig.Host, cacheConfig.RedisConfig.Port),
-		Username: cacheConfig.RedisConfig.User,
-		Password: cacheConfig.RedisConfig.Password,
-		DB:       cacheConfig.RedisConfig.DB,
+	if err := LoadCacheConfig(); err != nil {
+		return err
+	}
+	tlsConfig, err := NewTLSConfig(cacheConfig.TLS, cacheConfig.CAFile, cacheConfig.ServerName, cacheConfig.Host)
+	if err != nil {
+		return err
+	}
+	client := redis.NewClient(&redis.Options{
+		Addr:         redisAddress(cacheConfig),
+		Username:     cacheConfig.User,
+		Password:     cacheConfig.Password,
+		DB:           int(cacheConfig.DB),
+		TLSConfig:    tlsConfig,
+		DialTimeout:  5 * time.Second,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 5 * time.Second,
 	})
 
-	_, err := Cache.Ping(context.Background()).Result()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = client.Ping(ctx).Result()
 	if err != nil {
-		return fmt.Errorf("failed to connected to redis: %s", err.Error())
+		_ = client.Close()
+		return fmt.Errorf("connect to Redis: %w", err)
 	}
 
+	Cache = client
 	log.Debug("Cache initialized")
 	return nil
 }
@@ -99,14 +115,14 @@ func ConnectCache() error {
 // Postgresql database for beast. The Db variable is the connection variable for the
 // database, which is not closed after creating a connection here and can
 // be used further after this.
-func Init() {
-	CacheMutex = &sync.Mutex{}
+func Init() error {
+	CacheMutex = &sync.RWMutex{}
 	if Cache == nil {
-		cacheError = ConnectCache()
-		if cacheError != nil {
-			log.Errorf("Error while initializing cache: %s", cacheError.Error())
+		if err := ConnectCache(); err != nil {
+			return fmt.Errorf("initialize cache: %w", err)
 		}
 	}
+	return nil
 }
 
 func EnableKeyspaceExpiryNotifications() error {
@@ -140,13 +156,16 @@ func EnableKeyspaceExpiryNotifications() error {
 	return Cache.Do(ctx, "CONFIG", "SET", "notify-keyspace-events", next).Err()
 }
 
+func ExpiryChannel(db uint32) string {
+	return fmt.Sprintf("__keyevent@%d__:expired", db)
+}
+
 func SubscribeExpiredInstanceMarkers(ctx context.Context, handler func(instanceID string)) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")
 	}
 
-	pattern := fmt.Sprintf("__keyevent@%d__:expired", cacheConfig.RedisConfig.DB)
-	pubsub := Cache.PSubscribe(ctx, pattern)
+	pubsub := Cache.PSubscribe(ctx, ExpiryChannel(cacheConfig.DB))
 	defer pubsub.Close()
 
 	if _, err := pubsub.Receive(ctx); err != nil {
@@ -180,301 +199,95 @@ func Close() error {
 
 	err := Cache.Close()
 	if err != nil {
-		log.Errorln(fmt.Sprintf("Error while closing cache connection gracefully: %s, attempting to terminate forcefully", err.Error()))
-		return TerminateCacheConnections()
+		return fmt.Errorf("close cache connection: %w", err)
 	}
-
+	Cache = nil
 	return nil
 }
 
-type cacheBackupEntry struct {
-	Key   string `json:"key"`
-	TTLMs int64  `json:"ttl_ms"`
-	Dump  string `json:"dump"`
-}
-
-type cacheBackupPayload struct {
-	Version   int                `json:"version"`
-	DB        int                `json:"db"`
-	CreatedAt string             `json:"created_at"`
-	Entries   []cacheBackupEntry `json:"entries"`
-}
-
-func newConfiguredRedisClient() *redis.Client {
-	return redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", cacheConfig.RedisConfig.Host, cacheConfig.RedisConfig.Port),
-		Username: cacheConfig.RedisConfig.User,
-		Password: cacheConfig.RedisConfig.Password,
-		DB:       cacheConfig.RedisConfig.DB,
-	})
-}
-
-func dumpCacheEntries(ctx context.Context, rdb *redis.Client) (*cacheBackupPayload, error) {
-	payload := &cacheBackupPayload{
-		Version:   1,
-		DB:        cacheConfig.RedisConfig.DB,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-		Entries:   []cacheBackupEntry{},
-	}
-
-	var cursor uint64
-	for {
-		keys, nextCursor, err := rdb.Scan(ctx, cursor, "*", 500).Result()
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range keys {
-			dumped, err := rdb.Dump(ctx, key).Result()
-			if err == redis.Nil {
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("dump key %q: %w", key, err)
-			}
-			pttl, err := rdb.PTTL(ctx, key).Result()
-			if err != nil {
-				return nil, fmt.Errorf("pttl key %q: %w", key, err)
-			}
-			var ttlMs int64
-			if pttl > 0 {
-				ttlMs = pttl.Milliseconds()
-			}
-			payload.Entries = append(payload.Entries, cacheBackupEntry{
-				Key:   key,
-				TTLMs: ttlMs,
-				Dump:  base64.StdEncoding.EncodeToString([]byte(dumped)),
-			})
-		}
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
-	}
-	return payload, nil
-}
-
 func BackupAndReset() error {
-	LoadCacheConfig()
-
-	err := BackupCache()
-	if err != nil {
-		log.Errorf("Error while backing up cache: %s", err)
+	if err := LoadCacheConfig(); err != nil {
 		return err
 	}
-	err = ResetCache()
-	if err != nil {
-		log.Errorf("Error while resetting up cache: %s", err)
-		return err
+	if err := BackupCache(); err != nil {
+		return fmt.Errorf("back up cache: %w", err)
 	}
-
-	backupPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_BACKUP_DIR, core.BEAST_REMOTES_DIR)
-	if err = utils.CreateIfNotExistDir(backupPath); err != nil {
-		log.Errorf("Error while creating backup directory: %s", err)
-		return err
+	if err := ResetCache(); err != nil {
+		return fmt.Errorf("reset cache: %w", err)
 	}
-
-	oldPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_REMOTES_DIR)
-	if _, statErr := os.Stat(oldPath); statErr == nil {
-		remoteBackup := filepath.Join(backupPath, core.BEAST_REMOTES_DIR+time.Now().Format("20060102150405")+".bak")
-		if err = os.Rename(oldPath, remoteBackup); err != nil {
-			log.Errorf("Error while backing up remote dir: %s", err)
-			return err
-		}
-	}
-
-	backupPath = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_BACKUP_DIR, core.BEAST_STAGING_DIR)
-	if err = utils.CreateIfNotExistDir(backupPath); err != nil {
-		log.Errorf("Error while creating backup directory: %s", err)
-		return err
-	}
-
-	oldPath = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR)
-	if _, statErr := os.Stat(oldPath); statErr == nil {
-		stagingBackup := filepath.Join(backupPath, core.BEAST_STAGING_DIR+time.Now().Format("20060102150405")+".bak")
-		if err = os.Rename(oldPath, stagingBackup); err != nil {
-			log.Errorf("Error while backing up staging dir: %s", err)
-			return err
-		}
-	}
-
 	return nil
 }
 
 func BackupCache() error {
-	if cacheConfig == (Config{}) {
-		LoadCacheConfig()
+	if cacheConfig == (RedisConfig{}) {
+		if err := LoadCacheConfig(); err != nil {
+			return err
+		}
 	}
 
 	backupPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_BACKUP_DIR, core.BEAST_CACHE_DIR)
-	if err := utils.CreateIfNotExistDir(backupPath); err != nil {
+	err := utils.CreateIfNotExistDir(backupPath)
+	if err != nil {
 		log.Errorf("Error while creating backup directory: %s", err)
 		return err
 	}
 
-	backupFile := fmt.Sprintf("%d_%s.bak", cacheConfig.RedisConfig.DB, time.Now().Format("20060102150405"))
-	fullBackupPath := filepath.Join(backupPath, backupFile)
+	backupFile := fmt.Sprintf("%d_%s.bak", cacheConfig.DB, time.Now().Format("20060102150405"))
 
-	ctx := context.Background()
-	rdb := newConfiguredRedisClient()
-	defer rdb.Close()
+	args := redisCLIConnectionArgs()
+	args = append(args, "--rdb", filepath.Join(backupPath, backupFile))
 
-	if _, err := rdb.Ping(ctx).Result(); err != nil {
-		return fmt.Errorf("failed to connect to redis for backup: %w", err)
-	}
-
-	payload, err := dumpCacheEntries(ctx, rdb)
+	environment := append(os.Environ(), fmt.Sprintf("REDISCLI_AUTH=%s", cacheConfig.Password))
+	output, err := utils.RunCommand(30*time.Minute, environment, "redis-cli", args...)
 	if err != nil {
-		return fmt.Errorf("failed to dump redis keys: %w", err)
+		return fmt.Errorf("back up Redis: %w; output: %s", err, output)
 	}
-	jsonBytes, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to serialize redis backup: %w", err)
-	}
-
-	if _, lookErr := exec.LookPath("redis-cli"); lookErr == nil {
-		args := []string{
-			"-h", cacheConfig.RedisConfig.Host,
-			"-p", cacheConfig.RedisConfig.Port,
-			"-n", strconv.Itoa(cacheConfig.RedisConfig.DB),
-		}
-		if cacheConfig.RedisConfig.User != "" {
-			args = append(args, "--user", cacheConfig.RedisConfig.User)
-		}
-		args = append(args, "--rdb", fullBackupPath)
-
-		cmd := exec.Command("redis-cli", args...)
-		if cacheConfig.RedisConfig.Password != "" {
-			cmd.Env = append(os.Environ(), fmt.Sprintf("REDISCLI_AUTH=%s", cacheConfig.RedisConfig.Password))
-		}
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			log.Warnf("redis-cli RDB backup failed (%v: %s), writing portable JSON backup", err, strings.TrimSpace(string(output)))
-			if writeErr := os.WriteFile(fullBackupPath, jsonBytes, 0600); writeErr != nil {
-				return writeErr
-			}
-		} else {
-			if writeErr := os.WriteFile(fullBackupPath+".json", jsonBytes, 0600); writeErr != nil {
-				return writeErr
-			}
-		}
-	} else {
-		if writeErr := os.WriteFile(fullBackupPath, jsonBytes, 0600); writeErr != nil {
-			return writeErr
-		}
-	}
-
-	log.Infof("Cache backup written to %s", fullBackupPath)
+	log.Debug("Backup successful.")
 	return nil
 }
 
 func ResetCache() error {
-	if cacheConfig == (Config{}) {
-		LoadCacheConfig()
+	if cacheConfig == (RedisConfig{}) {
+		if err := LoadCacheConfig(); err != nil {
+			return err
+		}
 	}
-	if err := TerminateCacheConnections(); err != nil {
-		log.Warnf("Unable to terminate connections cleanly: %s", err)
-	}
-
-	ctx := context.Background()
-	rdb := newConfiguredRedisClient()
-	defer rdb.Close()
-
-	if err := rdb.FlushDB(ctx).Err(); err != nil {
-		return fmt.Errorf("drop cache error: %w", err)
+	args := append(redisCLIConnectionArgs(), "FLUSHDB")
+	environment := append(os.Environ(), fmt.Sprintf("REDISCLI_AUTH=%s", cacheConfig.Password))
+	output, err := utils.RunCommand(2*time.Minute, environment, "redis-cli", args...)
+	if err != nil {
+		return fmt.Errorf("flush Redis database: %w; output: %s", err, output)
 	}
 
 	log.Debug("Reset successful.")
 	return nil
 }
 
-// Terminate all active connections before dropping
-func TerminateCacheConnections() error {
-	if cacheConfig == (Config{}) {
-		LoadCacheConfig()
+func redisCLIConnectionArgs() []string {
+	args := []string{
+		"-h", cacheConfig.Host,
+		"-p", cacheConfig.Port,
+		"-n", strconv.FormatUint(uint64(cacheConfig.DB), 10),
 	}
-
-	adminPassword := cacheConfig.RedisConfig.DefaultPassword
-	adminUser := core.REDIS_DEFAULT_USER
-	if adminPassword == "" {
-		adminUser = cacheConfig.RedisConfig.User
-		adminPassword = cacheConfig.RedisConfig.Password
+	if cacheConfig.User != "" {
+		args = append(args, "--user", cacheConfig.User)
 	}
-
-	adminClient := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", cacheConfig.RedisConfig.Host, cacheConfig.RedisConfig.Port),
-		Username: adminUser,
-		Password: adminPassword,
-		DB:       cacheConfig.RedisConfig.DB,
-	})
-	defer adminClient.Close()
-
-	ctx := context.Background()
-	if _, err := adminClient.Ping(ctx).Result(); err != nil {
-		log.Warnf("Terminate connections ping warning: %s", err.Error())
-		return nil
+	if cacheConfig.TLS {
+		args = append(args, "--tls")
+		if cacheConfig.CAFile != "" {
+			args = append(args, "--cacert", cacheConfig.CAFile)
+		}
+		if cacheConfig.ServerName != "" {
+			args = append(args, "--sni", cacheConfig.ServerName)
+		}
 	}
-
-	args := []interface{}{"CLIENT", "KILL", "SKIPME", "yes"}
-	if cacheConfig.RedisConfig.User != "" {
-		args = []interface{}{"CLIENT", "KILL", "USER", cacheConfig.RedisConfig.User, "SKIPME", "yes"}
-	}
-	if _, err := adminClient.Do(ctx, args...).Result(); err != nil {
-		log.Warnf("Terminate connections warning: %s", err.Error())
-	}
-
-	return nil
+	return args
 }
 
 func RestoreCache(backupFile string) error {
-	if cacheConfig == (Config{}) {
-		LoadCacheConfig()
-	}
-	if err := utils.ValidateFileExists(backupFile); err != nil {
-		return fmt.Errorf("backup file %q not accessible: %w", backupFile, err)
-	}
-
-	raw, err := os.ReadFile(backupFile)
-	if err != nil {
-		return fmt.Errorf("read backup file %q: %w", backupFile, err)
-	}
-
-	// If given an RDB file, look for the portable JSON sidecar produced by BackupCache.
-	if len(raw) >= 5 && string(raw[:5]) == "REDIS" {
-		sidecar := backupFile + ".json"
-		if sidecarBytes, sidecarErr := os.ReadFile(sidecar); sidecarErr == nil {
-			raw = sidecarBytes
-		} else {
-			return fmt.Errorf("raw RDB file %q cannot be hot-loaded into running Redis without a %q key dump or Redis server restart", backupFile, sidecar)
-		}
-	}
-
-	var payload cacheBackupPayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return fmt.Errorf("parse cache backup %q: %w", backupFile, err)
-	}
-
-	ctx := context.Background()
-	rdb := newConfiguredRedisClient()
-	defer rdb.Close()
-
-	if _, err := rdb.Ping(ctx).Result(); err != nil {
-		return fmt.Errorf("failed to connect to redis for restore: %w", err)
-	}
-
-	for _, entry := range payload.Entries {
-		dumped, err := base64.StdEncoding.DecodeString(entry.Dump)
-		if err != nil {
-			return fmt.Errorf("decode dump for key %q: %w", entry.Key, err)
-		}
-		ttl := time.Duration(0)
-		if entry.TTLMs > 0 {
-			ttl = time.Duration(entry.TTLMs) * time.Millisecond
-		}
-		if err := rdb.RestoreReplace(ctx, entry.Key, ttl, string(dumped)).Err(); err != nil {
-			return fmt.Errorf("restore key %q: %w", entry.Key, err)
-		}
-	}
-
-	log.Infof("Restored %d cache keys from %s", len(payload.Entries), backupFile)
-	return nil
+	/*
+		The primary issue with restoring cache is that it needs to be written to /var/lib and redis needs to be restarted.
+		Redis will then pick up the changes and continue from there.
+	*/
+	return fmt.Errorf("Redis restore is not implemented; no data was changed")
 }

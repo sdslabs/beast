@@ -1,27 +1,13 @@
 # Getting started
 
-[Set up Beast](Setup.md), then use a static challenge to verify the API and deployment pipeline.
+1. Follow [Setup](Setup.md) to build Beast, configure TLS/PostgreSQL/Redis, and create an administrator.
+2. Start the controller with `beast run --health-probe`.
+3. Authenticate with `beast getauth --host https://localhost:5005 --ca-file "$HOME/.beast/secrets/tls.crt" --username <admin>`.
+4. Create an empty challenge directory and run `beast new` inside it.
+5. Edit the generated `beast.toml` and place static files in `public/`.
+6. Run `beast verify --local-directory "$PWD"`.
+7. As an administrator on the controller, deploy locally with `beast challenge deploy --local-directory "$PWD"`; otherwise commit the directory beneath `challenges/` in a configured SSH Git remote or upload a bounded ZIP through the API.
 
-## Deploy a static challenge
+Use lowercase challenge names containing only letters, digits, dots, underscores, and hyphens. Do not include symlinks, device files, sockets, or paths outside the challenge root.
 
-From the repository root, validate the bundled example and deploy it.
-
-```sh
-beast verify "$PWD/_examples/static-chall"
-beast challenge deploy --local-directory "$PWD/_examples/static-chall"
-beast chall-details --status deployed
-```
-
-With the API running, fetch its public asset.
-
-```sh
-curl -fsS 'http://localhost:5005/api/info/download?challenge=static-chall&asset=backdoor.png'
-```
-
-`beast challenge undeploy static-chall` marks the challenge undeployed and keeps its staged files. Use `beast challenge purge static-chall` when you intend to remove the challenge and its competition records.
-
-## Create a challenge
-
-From a new challenge directory, run `beast new` to create a starting `beast.toml` and `Dockerfile`. Edit the author, replace the placeholder public key and flag, and select the challenge type. Keep the metadata name equal to the directory name. Run `beast verify "$PWD"` from that directory, or call `beast verify /path/to/challenge` from elsewhere.
-
-For a containerized challenge, `[challenge.env].ports` lists container ports and `[challenge.env].docker_context` (or `docker_compose`) specifies the build definition. Beast allocates host ports when it deploys. The [challenge configuration reference](ChallConfig.md) covers static assets, Dockerfiles, and Compose.
+The generated scaffold is a static challenge. For service, web, custom Dockerfile, Compose, and instanced variants, see [Challenge types](ChallTypes.md), [Challenge configuration](ChallConfig.md), and the repository's `_examples/` directory.

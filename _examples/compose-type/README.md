@@ -1,16 +1,10 @@
-# Shared Docker Compose example
+# Compose example (PHP + MySQL)
 
-The `docker_compose` field in `beast.toml` points to the Compose project for this PHP and MySQL challenge. Beast supplies the host port to the app through the `APP_PORT` environment variable.
+This example uses Beast's constrained Compose schema. `${APP_PORT}` is allocated by Beast and mapped to the web container. Both services declare CPU, memory, PID, capability, and `no-new-privileges` controls.
 
-From the repository root, deploy the definition using an author or administrator token.
-
-```sh
-curl -fsS -H "Authorization: Bearer $TOKEN" \
-  --data-urlencode "challenge_dir=$PWD/_examples/compose-type" \
-  http://localhost:5005/api/manage/deploy/local/
-
-curl -fsS -H "Authorization: Bearer $TOKEN" \
-  http://localhost:5005/api/status/challenge/compose-type
+```bash
+beast verify --local-directory "$PWD/_examples/compose-type"
+beast challenge deploy --local-directory "$PWD/_examples/compose-type"
 ```
 
-Once the status is `Deployed`, read `GET /api/info/challenge/compose-type` and open the host and allocated port returned in `deployedLink` and `ports`.
+Use `beast challenge show compose-type` to obtain the selected worker and allocated port. The challenge application itself serves plain HTTP; do not confuse it with the HTTPS Beast management API.

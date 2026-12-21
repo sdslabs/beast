@@ -1,8 +1,8 @@
 package cr
 
 import (
-	"bytes"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,24 +15,16 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/errdefs"
-	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
-	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/pkg/defaults"
 	utils "github.com/sdslabs/beastv4/utils"
 
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/net/context"
 )
 
 type PortMapping struct {
 	HostPort      uint32
 	ContainerPort uint32
-}
-
-type ExecResult struct {
-	ExitCode int
-	Output   string
 }
 
 // TrafficType is the protocol supported by container ingress and egress through
@@ -49,7 +41,11 @@ const (
 	UDPTraffic TrafficType = "udp"
 
 	DefaultTraffic TrafficType = TCPTraffic
+
+	maxContainerLogBytes int64 = 4 << 20
 )
+
+var errContainerLogLimit = errors.New("container logs exceed 4 MiB limit")
 
 func IsValidTrafficType(t string) bool {
 	switch TrafficType(t) {
@@ -100,13 +96,16 @@ func SearchContainerByFilter(filterMap map[string]string) ([]types.Container, er
 	if err != nil {
 		return []types.Container{}, err
 	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
 
 	filterArgs := filters.NewArgs()
 	for key, val := range filterMap {
 		filterArgs.Add(key, val)
 	}
 
-	containers, err := cli.ContainerList(context.Background(), types.ContainerListOptions{
+	containers, err := cli.ContainerList(ctx, types.ContainerListOptions{
 		All:     true,
 		Filters: filterArgs,
 	})
@@ -120,13 +119,16 @@ func SearchRunningContainerByFilter(filterMap map[string]string) ([]types.Contai
 	if err != nil {
 		return []types.Container{}, err
 	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
 
 	filterArgs := filters.NewArgs()
 	for key, val := range filterMap {
 		filterArgs.Add(key, val)
 	}
 
-	containers, err := cli.ContainerList(context.Background(), types.ContainerListOptions{
+	containers, err := cli.ContainerList(ctx, types.ContainerListOptions{
 		Filters: filterArgs,
 	})
 
@@ -138,9 +140,12 @@ func StopAndRemoveContainer(containerId string) error {
 	if err != nil {
 		return err
 	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
 
 	// Try to stop using default timeout we are using for beast
-	err = cli.ContainerStop(context.Background(), containerId, &defaults.DefaultDockerStopTimeout)
+	err = cli.ContainerStop(ctx, containerId, &defaults.DefaultDockerStopTimeout)
 	if errdefs.IsNotFound(err) {
 		return nil
 	}
@@ -150,7 +155,7 @@ func StopAndRemoveContainer(containerId string) error {
 	log.Debug("Stopped container with ID ", containerId)
 
 	log.Debug("Removing container with ID ", containerId)
-	err = cli.ContainerRemove(context.Background(), containerId, types.ContainerRemoveOptions{
+	err = cli.ContainerRemove(ctx, containerId, types.ContainerRemoveOptions{
 		RemoveVolumes: false,
 		RemoveLinks:   false,
 		Force:         true,
@@ -162,13 +167,38 @@ func StopAndRemoveContainer(containerId string) error {
 	return err
 }
 
+func (c CreateContainerConfig) DockerLabels() map[string]string {
+	project := utils.ProjectNameNotInstanced(c.ChallengeName)
+	labels := map[string]string{
+		"beast.challenge":             c.ChallengeName,
+		"com.sdslabs.beast.project":   project,
+		"com.docker.compose.project":  project,
+		"com.sdslabs.beast.challenge": c.ChallengeName,
+	}
+	for k, v := range c.Labels {
+		labels[k] = v
+	}
+	return labels
+}
+
 func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, error) {
+	if containerConfig == nil {
+		return "", errors.New("container configuration is required")
+	}
+	if containerConfig.ImageId == "" {
+		return "", errors.New("container image ID is required")
+	}
+	if err := ValidateResourceLimits(containerConfig.CPUShares, containerConfig.CPUsLimit, containerConfig.Memory, containerConfig.PidsLimit); err != nil {
+		return "", fmt.Errorf("invalid container resource limits: %w", err)
+	}
 	containerName := containerConfig.ContainerName
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPILongTimeout)
+	defer cancel()
 	cli, err := newDockerClient()
 	if err != nil {
 		return "", err
 	}
+	defer cli.Close()
 
 	portSet := make(nat.PortSet)
 	portMap := make(nat.PortMap)
@@ -187,33 +217,14 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 		}}
 	}
 
-	labels := map[string]string{
-		"beast.challenge":             containerConfig.ChallengeName,
-		"com.sdslabs.beast.project":   utils.ProjectNameNotInstanced(containerConfig.ChallengeName),
-		"com.docker.compose.project":  utils.ProjectNameNotInstanced(containerConfig.ChallengeName),
-		"com.sdslabs.beast.challenge": containerConfig.ChallengeName,
-	}
-	for k, v := range containerConfig.Labels {
-		labels[k] = v
-	}
-
 	config := &container.Config{
 		Image:        containerConfig.ImageId,
 		ExposedPorts: portSet,
 		Env:          containerConfig.ContainerEnv,
-		Labels:       labels,
+		Labels:       containerConfig.DockerLabels(),
 	}
 
-	var mountBindings []mount.Mount
-	for src, dest := range containerConfig.MountsMap {
-		mnt := mount.Mount{
-			Type:   mount.TypeBind,
-			Source: src,
-			Target: dest,
-		}
-
-		mountBindings = append(mountBindings, mnt)
-	}
+	mountBindings := readOnlyBindMounts(containerConfig.MountsMap)
 
 	resources := container.Resources{
 		NanoCPUs:  int64(containerConfig.CPUsLimit * 1e9),
@@ -228,15 +239,9 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 		NetworkMode:  container.NetworkMode(containerConfig.ContainerNetwork),
 		Resources:    resources,
 	}
+	applyDefaultContainerSecurity(hostConfig)
 
 	createResp, err := cli.ContainerCreate(ctx, config, hostConfig, nil, nil, containerName)
-	if err != nil && len(containerConfig.MountsMap) > 0 && strings.Contains(err.Error(), "bind source path does not exist") {
-		if binds, ok := verifiedHostBinds(containerConfig.MountsMap); ok {
-			hostConfig.Mounts = nil
-			hostConfig.Binds = binds
-			createResp, err = cli.ContainerCreate(ctx, config, hostConfig, nil, nil, containerName)
-		}
-	}
 	if err != nil {
 		log.Errorf("Error while creating the container with name %s", containerName)
 		return "", err
@@ -248,81 +253,121 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 	}
 
 	if err := cli.ContainerStart(ctx, containerId, types.ContainerStartOptions{}); err != nil {
-		if cleanupErr := cli.ContainerRemove(ctx, containerId, types.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); cleanupErr != nil {
-			log.Warnf("Unable to remove container %s after startup failure: %v", containerId, cleanupErr)
+		removeErr := cli.ContainerRemove(ctx, containerId, types.ContainerRemoveOptions{Force: true})
+		if removeErr != nil {
+			log.Errorf("Error while removing failed container %s: %s", containerId, removeErr)
 		}
+		log.Errorf("Error while starting the container : %s", err)
 		return "", err
 	}
 
 	return containerId, nil
 }
 
-func verifiedHostBinds(mountsMap map[string]string) ([]string, bool) {
-	if len(mountsMap) == 0 {
-		return nil, false
+func readOnlyBindMounts(mounts map[string]string) []mount.Mount {
+	bindings := make([]mount.Mount, 0, len(mounts))
+	for src, dest := range mounts {
+		bindings = append(bindings, mount.Mount{
+			Type:     mount.TypeBind,
+			Source:   src,
+			Target:   dest,
+			ReadOnly: true,
+		})
 	}
-	binds := make([]string, 0, len(mountsMap))
-	for src, dest := range mountsMap {
-		if src == "" || dest == "" || strings.Contains(src, ":") || strings.Contains(dest, ":") {
-			return nil, false
-		}
-		if _, err := os.Stat(src); err != nil {
-			return nil, false
-		}
-		binds = append(binds, fmt.Sprintf("%s:%s", src, dest))
-	}
-	return binds, true
+	return bindings
+}
+
+func applyDefaultContainerSecurity(hostConfig *container.HostConfig) {
+	hostConfig.CapDrop = []string{"ALL"}
+	hostConfig.SecurityOpt = []string{"no-new-privileges"}
 }
 
 func GetContainerStdLogs(containerID string) (*Log, error) {
-	var stdout, stderr bytes.Buffer
-	if err := writeContainerLogs(containerID, false, &stdout, &stderr); err != nil {
+	cli, err := newDockerClient()
+	if err != nil {
 		return nil, err
 	}
-	return &Log{Stdout: stdout.String(), Stderr: stderr.String()}, nil
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
+
+	stdout, err := cli.ContainerLogs(ctx, containerID, types.ContainerLogsOptions{
+		ShowStdout: true,
+		Details:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer stdout.Close()
+
+	stdoutlogs, err := readContainerLogs(stdout, maxContainerLogBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read container stdout: %w", err)
+	}
+
+	stderr, err := cli.ContainerLogs(ctx, containerID, types.ContainerLogsOptions{
+		ShowStderr: true,
+		Details:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer stderr.Close()
+
+	stderrlogs, err := readContainerLogs(stderr, maxContainerLogBytes-int64(len(stdoutlogs)))
+	if err != nil {
+		return nil, fmt.Errorf("read container stderr: %w", err)
+	}
+
+	return &Log{Stdout: string(stdoutlogs), Stderr: string(stderrlogs)}, nil
+}
+
+func readContainerLogs(reader io.Reader, limit int64) ([]byte, error) {
+	logs, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(logs)) > limit {
+		return nil, errContainerLogLimit
+	}
+	return logs, nil
 }
 
 func ShowLiveContainerLogs(containerID string) error {
-	return writeContainerLogs(containerID, true, os.Stdout, os.Stderr)
-}
-
-func writeContainerLogs(containerID string, follow bool, stdout, stderr io.Writer) error {
-	ctx := context.Background()
 	cli, err := newDockerClient()
 	if err != nil {
 		return err
 	}
 	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
 
-	info, err := cli.ContainerInspect(ctx, containerID)
-	if err != nil {
-		return err
-	}
 	stream, err := cli.ContainerLogs(ctx, containerID, types.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Details:    true,
-		Follow:     follow,
 	})
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
 
-	if info.Config != nil && info.Config.Tty {
-		_, err = io.Copy(stdout, stream)
-	} else {
-		_, err = stdcopy.StdCopy(stdout, stderr, stream)
+	logs, err := readContainerLogs(stream, maxContainerLogBytes)
+	if err != nil {
+		return fmt.Errorf("read container logs: %w", err)
 	}
-	return err
+	fmt.Println(string(logs))
+	return nil
 }
 
 func CommitContainer(containerId string) (string, error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPILongTimeout)
+	defer cancel()
 	cli, err := newDockerClient()
 	if err != nil {
 		return "", err
 	}
+	defer cli.Close()
 
 	commitResp, err := cli.ContainerCommit(ctx, containerId, types.ContainerCommitOptions{})
 	if err != nil {
@@ -330,93 +375,6 @@ func CommitContainer(containerId string) (string, error) {
 	}
 
 	return NormalizeImageID(commitResp.ID)
-}
-
-func RunCommandInContainer(containerID string, cmd []string) (ExecResult, error) {
-	result := ExecResult{
-		ExitCode: 1,
-	}
-
-	cli, err := newDockerClient()
-	if err != nil {
-		return result, err
-	}
-
-	ctx := context.Background()
-
-	execResp, err := cli.ContainerExecCreate(
-		ctx,
-		containerID,
-		types.ExecConfig{
-			Cmd:          cmd,
-			Tty:          true,
-			AttachStdout: true,
-			AttachStderr: true,
-		},
-	)
-	if err != nil {
-		return result, err
-	}
-
-	resp, err := cli.ContainerExecAttach(
-		ctx,
-		execResp.ID,
-		types.ExecStartCheck{},
-	)
-	if err != nil {
-		return result, err
-	}
-	defer resp.Close()
-
-	var output bytes.Buffer
-	_, err = io.Copy(&output, resp.Reader)
-	if err != nil {
-		return result, err
-	}
-
-	result.Output = output.String()
-
-	inspect, err := cli.ContainerExecInspect(ctx, execResp.ID)
-	if err != nil {
-		return result, err
-	}
-
-	result.ExitCode = inspect.ExitCode
-	return result, nil
-}
-
-// HasExposedPort checks via the Docker SDK whether the container has the specified port
-// published/configured in NetworkSettings.Ports or Config.ExposedPorts.
-func HasExposedPort(containerID string, port uint32, traffic TrafficType) (bool, error) {
-	cli, err := newDockerClient()
-	if err != nil {
-		return false, err
-	}
-	inspect, err := cli.ContainerInspect(context.Background(), containerID)
-	if err != nil {
-		return false, err
-	}
-	proto := traffic.String()
-	if proto == "" {
-		proto = DefaultTraffic.String()
-	}
-	key := nat.Port(fmt.Sprintf("%d/%s", port, proto))
-	if inspect.NetworkSettings != nil {
-		if bindings, ok := inspect.NetworkSettings.Ports[key]; ok && len(bindings) > 0 {
-			return true, nil
-		}
-	}
-	if inspect.Config != nil {
-		if _, ok := inspect.Config.ExposedPorts[key]; ok {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// VerifyComposeProjectRunning verifies all services in a docker compose project are running.
-func VerifyComposeProjectRunning(projectName string) error {
-	return validateAllComposeServicesRunning(projectName, projectName)
 }
 
 func DeployContainerFromCompose(challengeName string, projectName string, stagedPath string, composeFileName string, ports map[string]uint32) (string, error) {
@@ -427,125 +385,41 @@ func DeployContainerFromCompose(challengeName string, projectName string, staged
 
 	// Deploy with project name - Docker Compose automatically labels containers with
 	// com.docker.compose.project=<projectName>
-	upCmd := newDockerCmd("compose",
+	arguments := []string{"compose",
 		"-f", composeFile,
 		"-p", projectName,
-		"up", "-d")
+		"up", "--wait", "--wait-timeout", "90"}
 
-	extraEnv := make([]string, 0, len(ports))
+	environment := os.Environ()
 	for variable, port := range ports {
-		extraEnv = append(extraEnv, fmt.Sprintf("%s=%s", variable, strconv.FormatUint(uint64(port), 10)))
+		environment = append(environment, fmt.Sprintf("%s=%s", variable, strconv.FormatUint(uint64(port), 10)))
 	}
 
-	upCmd.Env = dockerCommandEnv(extraEnv...)
-
-	var upOutput bytes.Buffer
-	upCmd.Stdout = &upOutput
-	upCmd.Stderr = &upOutput
-
-	if err := upCmd.Run(); err != nil {
-		log.Errorf("docker compose up failed for challenge %s. Output:\n%s", challengeName, upOutput.String())
-		return "", fmt.Errorf("error while running docker compose up: %v", err)
-	}
-
-	if err := validateAllComposeServicesRunning(projectName, challengeName); err != nil {
-		return "", err
+	upOutput, err := runRuntimeCommand("docker", arguments, runtimeCommandOptions{environment: environment})
+	if err != nil {
+		log.Errorf("docker compose up failed for challenge %s. Output:\n%s", challengeName, upOutput)
+		return "", cleanupFailedComposeDeployment(projectName, fmt.Errorf("run docker compose up: %w", err))
 	}
 
 	primaryContainerId, err := getPrimaryComposeContainerId(projectName)
 	if err != nil {
-		return "", fmt.Errorf("get primary container for %s: %w", challengeName, err)
+		return "", cleanupFailedComposeDeployment(projectName, fmt.Errorf("get primary container for challenge %s: %w", challengeName, err))
 	}
-
-	log.Printf("container Id: %s", primaryContainerId)
 
 	log.Debugf("Verified challenge %s services are running. Primary container: %s", challengeName, primaryContainerId)
 	return primaryContainerId, nil
 }
 
-func validateAllComposeServicesRunning(projectName, challengeName string) error {
-	psCmd := newDockerCmd("compose", "-p", projectName, "ps", "--format", "json")
-	var psOutput bytes.Buffer
-	psCmd.Stdout = &psOutput
-	psCmd.Stderr = &psOutput
-
-	if err := psCmd.Run(); err != nil {
-		return fmt.Errorf("error checking container status after compose up for challenge %s. Output:\n%s", challengeName, psOutput.String())
-	}
-
-	output := strings.TrimSpace(psOutput.String())
-	if output == "" {
-		return fmt.Errorf("no services found after compose up for challenge %s", challengeName)
-	}
-
-	type ComposeService struct {
-		ID      string `json:"ID"`
-		Name    string `json:"Name"`
-		Service string `json:"Service"`
-		State   string `json:"State"`
-		Status  string `json:"Status"`
-	}
-
-	var services []ComposeService
-	var notRunningServices []string
-
-	if strings.HasPrefix(output, "[") {
-		if err := json.Unmarshal([]byte(output), &services); err != nil {
-			return fmt.Errorf("failed to parse compose services JSON array for %s: %v", challengeName, err)
-		}
-	} else {
-		for _, line := range strings.Split(output, "\n") {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-
-			var service ComposeService
-			if err := json.Unmarshal([]byte(line), &service); err != nil {
-				log.Warnf("Failed to parse compose service JSON: %v. Line: %s", err, line)
-				continue
-			}
-
-			services = append(services, service)
-		}
-	}
-
-	for _, service := range services {
-		if service.State != "running" && !strings.HasPrefix(service.Status, "Up") {
-			notRunningServices = append(notRunningServices, service.Service)
-			log.Warnf("Service %s is not running. State: %s, Status: %s", service.Service, service.State, service.Status)
-		} else {
-			log.Debugf("Service %s (name: %s) is running with status: %s", service.Service, service.Name, service.Status)
-		}
-	}
-
-	if len(services) == 0 {
-		return fmt.Errorf("no services detected for challenge %s", challengeName)
-	}
-
-	if len(notRunningServices) > 0 {
-		return fmt.Errorf("services not running for challenge %s: %v", challengeName, notRunningServices)
-	}
-
-	log.Debugf("Verified all %d services are running for challenge %s", len(services), challengeName)
-	return nil
-}
-
+// gets the first container ID from a compose project
 func getPrimaryComposeContainerId(projectName string) (string, error) {
-	args := []string{"compose", "-p", projectName, "ps", "-q"}
-	if _, instanced := utils.ExtractInstanceIDFromComposeProjectName(projectName); instanced {
-		args = append(args, core.SSH_CONTAINER_COMPOSE)
-	}
-	psCmd := newDockerCmd(args...)
-	var output bytes.Buffer
-	psCmd.Stdout = &output
-
-	if err := psCmd.Run(); err != nil {
-		return "", fmt.Errorf("list containers for Compose project %s: %w", projectName, err)
+	output, err := runRuntimeCommand("docker", []string{"compose", "-p", projectName, "ps", "-q"}, runtimeCommandOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get container IDs: %v", err)
 	}
 
-	containerIds := strings.Fields(strings.TrimSpace(output.String()))
+	containerIds := strings.Fields(strings.TrimSpace(output))
 	if len(containerIds) == 0 {
-		return "", fmt.Errorf("no primary container found in Compose project %s", projectName)
+		return "", fmt.Errorf("no containers found for project %s", projectName)
 	}
 
 	// Return first 12 characters of the first container ID
@@ -559,34 +433,32 @@ func getPrimaryComposeContainerId(projectName string) (string, error) {
 func ComposeDownProject(projectName string) error {
 	log.Debugf("Stopping docker compose project %s", projectName)
 
-	downCmd := newDockerCmd("compose", "-p", projectName, "down")
-	var downOutput bytes.Buffer
-	downCmd.Stdout = &downOutput
-	downCmd.Stderr = &downOutput
-
-	if err := downCmd.Run(); err != nil {
-		return fmt.Errorf("docker compose down failed for project %s: %v. Output: %s", projectName, err, downOutput.String())
+	downOutput, err := runRuntimeCommand("docker", []string{"compose", "-p", projectName, "down"}, runtimeCommandOptions{})
+	if err != nil {
+		return fmt.Errorf("docker compose down failed for project %s: %v. Output: %s", projectName, err, downOutput)
 	}
 
 	log.Debugf("Successfully stopped compose project %s", projectName)
 	return nil
 }
 
-// ComposePurgeProject runs compose down with volumes/images removal for an explicit -p name.
+// Keep explicitly tagged images: other projects can be using the same image.
 func ComposePurgeProject(projectName string) error {
 	log.Debugf("Purging docker compose project %s", projectName)
 
-	purgeCmd := newDockerCmd("compose", "-p", projectName,
-		"down", "--remove-orphans", "--volumes", "--rmi", "all")
-
-	var purgeOutput bytes.Buffer
-	purgeCmd.Stdout = &purgeOutput
-	purgeCmd.Stderr = &purgeOutput
-
-	if err := purgeCmd.Run(); err != nil {
-		return fmt.Errorf("docker compose purge failed for project %s: %v. Output: %s", projectName, err, purgeOutput.String())
+	purgeOutput, err := runRuntimeCommand("docker", []string{"compose", "-p", projectName,
+		"down", "--remove-orphans", "--volumes", "--rmi", "local"}, runtimeCommandOptions{})
+	if err != nil {
+		return fmt.Errorf("docker compose purge failed for project %s: %v. Output: %s", projectName, err, purgeOutput)
 	}
 
 	log.Debugf("Successfully purged compose project %s", projectName)
 	return nil
+}
+
+func cleanupFailedComposeDeployment(projectName string, deploymentErr error) error {
+	if cleanupErr := ComposeDownProject(projectName); cleanupErr != nil {
+		return errors.Join(deploymentErr, fmt.Errorf("clean up failed compose deployment: %w", cleanupErr))
+	}
+	return deploymentErr
 }

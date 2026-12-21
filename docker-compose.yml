@@ -2,10 +2,10 @@ services:
   postgres:
     image: postgres:16
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-beast_database_postgress_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-doorword}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-beast}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -16,9 +16,9 @@ services:
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     environment:
-      - REDIS_DEFAULT_PASSWORD=${REDIS_DEFAULT_PASSWORD:-redis_default_password}
+      - REDIS_DEFAULT_PASSWORD=${REDIS_DEFAULT_PASSWORD:?set REDIS_DEFAULT_PASSWORD}
       - REDIS_USER=${REDIS_USER:-beast_user}
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-doorword}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD}
       - REDIS_DB=${REDIS_DB:-0}
     command: ["sh", "/usr/local/bin/bootstrap-redis.sh"]
     volumes:

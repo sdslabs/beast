@@ -1,19 +1,8 @@
 FROM ubuntu:24.04
-
-RUN groupadd -g 1337 beast-grp \
-    && useradd -u 1337 -g 1337 -ms /bin/bash beast
-
-RUN apt-get update && apt-get install -y --no-install-recommends gcc xinetd \
-    && rm -rf /var/lib/apt/lists/*
-
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev xinetd && rm -rf /var/lib/apt/lists/* && useradd -u 1337 beast
 WORKDIR /challenge
-COPY . /challenge
-
-RUN chmod u+x /challenge/setup.sh && /challenge/setup.sh \
-    && chmod +x /challenge/pwn \
-    && cp /challenge/ctf.xinetd /etc/xinetd.d/pwn_service \
-    && chmod 600 /challenge/beast.toml
-
-EXPOSE 10003
-
-CMD ["xinetd", "-dontfork"]
+COPY pwn_me.c setup.sh flag.txt ./
+COPY ctf.xinetd /etc/xinetd.d/pwn_service
+RUN sh setup.sh
+USER beast
+CMD ["xinetd", "-dontfork", "-filelog", "/dev/stderr"]

@@ -50,13 +50,10 @@ func setupSubmissionTestDB(t *testing.T) func() {
 	previousDB := Db
 	previousMux := DBMux
 	Db = testDB
-	DBMux = &sync.Mutex{}
+	DBMux = &sync.RWMutex{}
 
-	if err := Db.AutoMigrate(&Challenge{}, &User{}, &UserChallenges{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}); err != nil {
+	if err := Db.AutoMigrate(&Challenge{}, &Transaction{}, &Port{}, &Tag{}, &User{}, &UserChallenges{}, &ChallengeMaintainer{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
-	}
-	if err := MigrateSubmissionGuards(); err != nil {
-		t.Fatalf("migrate submission guards: %v", err)
 	}
 
 	return func() {
@@ -92,7 +89,6 @@ func createSubmissionTestUser(t *testing.T, username string) User {
 		Email: username + "@example.test",
 		AuthModel: auth.AuthModel{
 			Username: username,
-			Password: []byte("test-password"),
 			Role:     core.USER_ROLES["contestant"],
 		},
 	}
@@ -105,11 +101,8 @@ func createSubmissionTestUser(t *testing.T, username string) User {
 func createSubmissionTestChallenge(t *testing.T, name string, maxAttempts int, dynamic bool) Challenge {
 	t.Helper()
 
-	author := createSubmissionTestUser(t, "author_"+name)
-
 	challenge := Challenge{
 		Name:            name,
-		AuthorID:        author.ID,
 		Type:            "web",
 		Difficulty:      "easy",
 		Flag:            "flag{correct}",
@@ -119,6 +112,8 @@ func createSubmissionTestChallenge(t *testing.T, name string, maxAttempts int, d
 		MinPoints:       100,
 		MaxAttemptLimit: maxAttempts,
 		Status:          core.DEPLOY_STATUS["deployed"],
+		ContainerId:     "container-" + name,
+		ImageId:         "image-" + name,
 	}
 	if err := Db.Create(&challenge).Error; err != nil {
 		t.Fatalf("create challenge %s: %v", name, err)
@@ -154,7 +149,7 @@ func TestConcurrentCorrectSubmissionsAwardOnce(t *testing.T) {
 				return
 			}
 
-			won, err := MarkSubmissionSolved(user.ID, challenge.ID, challenge.Flag, false, now)
+			won, err := AwardSolve(user.ID, challenge.ID, challenge.Flag, false, now)
 			if err != nil {
 				errCh <- err
 				return
@@ -163,10 +158,6 @@ func TestConcurrentCorrectSubmissionsAwardOnce(t *testing.T) {
 				return
 			}
 
-			if err := AwardUserScore(user.ID, int64(challenge.Points)); err != nil {
-				errCh <- err
-				return
-			}
 			atomic.AddInt32(&awards, 1)
 		}()
 	}
@@ -332,7 +323,7 @@ func TestDynamicScoreDirtyCoalescesConcurrentMarks(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if err := MarkDynamicScoreDirty(challenge.ID, user.ID, time.Now()); err != nil {
+			if err := markDynamicScoreDirty(Db, challenge.ID, user.ID, time.Now()); err != nil {
 				errCh <- err
 			}
 		}()
@@ -355,5 +346,27 @@ func TestDynamicScoreDirtyCoalescesConcurrentMarks(t *testing.T) {
 	}
 	if dirty[0].ChallengeID != challenge.ID {
 		t.Fatalf("expected dirty marker for challenge %d, got %d", challenge.ID, dirty[0].ChallengeID)
+	}
+}
+
+func TestFailedRescoreRequestRollsBackSolveAndPoints(t *testing.T) {
+	defer setupSubmissionTestDB(t)()
+	user := createSubmissionTestUser(t, "rollback")
+	challenge := createSubmissionTestChallenge(t, "rollback", -1, false)
+	now := time.Now()
+	if _, err := ReserveSubmissionAttempt(user.ID, challenge.ID, -1, challenge.Flag, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := Db.Migrator().DropTable(&DynamicScoreDirty{}); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := AwardSolve(user.ID, challenge.ID, challenge.Flag, true, now); err == nil || won {
+		t.Fatal("accepted solve without durable rescore request")
+	}
+	if won, err := AwardSolve(user.ID, challenge.ID, challenge.Flag, false, now); err != nil || !won {
+		t.Fatalf("retry: %v, %v", won, err)
+	}
+	if err := Db.First(&user, user.ID).Error; err != nil || user.Score != challenge.Points {
+		t.Fatalf("retry score %d, %v", user.Score, err)
 	}
 }

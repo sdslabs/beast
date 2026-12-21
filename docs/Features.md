@@ -1,11 +1,28 @@
 # Features
 
-- Deploy a challenge from a local directory or configure Git remotes as the source of challenge definitions. Beast can sync them on demand and periodically.
-- Build images and manage Docker or Compose workloads, including shared services and per-user instances with expiring leases.
-- Publish static assets through the API or the optional Nginx static server.
-- Use the CLI or HTTP API to deploy, check status, view logs, and administer a competition.
-- Support competition registration, JWT login, optional email verification and recovery, flag submissions, hints, attempt limits, dynamic scoring, and leaderboard administration.
-- Run periodic health checks and send deployment notifications through configured Slack and Discord webhooks. The API also streams competition announcements through server-sent events.
-- Back up and restore PostgreSQL and Redis through the CLI.
+## Challenge lifecycle
 
-See [setup](Setup.md) for host requirements and [challenge types](ChallTypes.md) for the supported deployment configurations.
+- Local directories or one/more SSH-authenticated Git remotes as challenge sources.
+- Static downloads, Dockerfile-based services, and constrained Compose projects.
+- Deploy, undeploy, redeploy, purge, logs, status, health probes, and administrator-controlled container execution.
+- Bounded asynchronous worker queue with task de-duplication and surfaced failures.
+- Local and SSH Docker workers with per-worker port ranges and round-robin placement.
+
+## Competition services
+
+- Password login with role-scoped JWT authorization.
+- Contestant registration/password reset, submissions, hints, prerequisites, attempt limits, and cheating records.
+- Optional dynamic scoring and freeze/unfreeze leaderboard behavior.
+- Per-user instances with expiration, extension limits, reconciliation, and administrator cleanup.
+- Slack/Discord notifications and SSE updates.
+
+## Safety controls
+
+- Mandatory HTTPS API with timeouts, request-size bounds, strict CORS, and controlled panic responses.
+- Strict global/challenge TOML and constrained Compose parsing.
+- Contained archive extraction and staging that reject traversal, links, special files, duplicates, and expansion abuse.
+- Default/hard-ceiling CPU, memory, and PID limits.
+- Verified SSH host keys and mandatory verified transport for remote PostgreSQL/Redis.
+- Unprivileged, digest-pinned static service with per-challenge read-only mounts.
+
+Docker-backed builds still execute trusted organizer code with root-equivalent daemon authority. These controls reduce mistakes and runtime exposure; they do not make hostile Dockerfiles or kernel exploits safe.

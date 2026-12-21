@@ -1,10 +1,12 @@
 package auth
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
+	"fmt"
+	"io"
 
 	"golang.org/x/crypto/pbkdf2"
 )
@@ -19,15 +21,16 @@ var (
 
 type AuthModel struct {
 	Username string `gorm:"not null;unique"`
-	Password []byte `gorm:"not null"`
-	Role     string `gorm:"not null"`
+	Password []byte `gorm:"non null"`
+	Role     string `gorm:"non null"`
 	Salt     []byte
 }
 
-func CreateModel(username, password, role string) AuthModel {
-
+func CreateModel(username, password, role string) (AuthModel, error) {
 	salt := make([]byte, 16)
-	rand.Read(salt)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return AuthModel{}, fmt.Errorf("generate password salt: %w", err)
+	}
 
 	auth1 := AuthModel{
 		Username: username,
@@ -35,12 +38,12 @@ func CreateModel(username, password, role string) AuthModel {
 		Salt:     salt,
 		Role:     role,
 	}
-	return auth1
+	return auth1, nil
 }
 
 func Authenticate(username, password string, authEntry AuthModel) (string, error) {
 	hashedPassword := pbkdf2.Key([]byte(password), authEntry.Salt, ITERATIONS, HASH_LENGTH, sha256.New)
-	if !bytes.Equal(hashedPassword, authEntry.Password) {
+	if subtle.ConstantTimeCompare(hashedPassword, authEntry.Password) != 1 {
 		return "", errors.New("The username or password is invalid")
 	}
 

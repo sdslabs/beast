@@ -1,6 +1,6 @@
 GO := go
-GO_BIN = $(or $(shell $(GO) env GOBIN),$(firstword $(subst :, ,$(shell $(GO) env GOPATH)))/bin)
-AIR ?= $(GO_BIN)/air
+AIR := $(shell $(GO) env GOPATH)/bin/air
+BEAST_BIN := $(if $(BEAST_OUTPUT),$(BEAST_OUTPUT),$(shell $(GO) env GOPATH)/bin/beast)
 
 # Pin the Swagger generator so the generated spec is reproducible.
 SWAG_VERSION ?= v1.16.4
@@ -16,20 +16,19 @@ help:
 	@echo "* requirements: Build beast extra artifacts requirements."
 	@echo "* check_format: Check for formatting errors using gofmt"
 	@echo "* format: format the go files using go_fmt in the project directory."
+	@echo "* test: Run tests for beast"
 	@echo "* swagger: Generate the API specification used by the server"
 	@echo "* cmdref: Generate the CLI reference"
-	@echo "* test: Run the Go test suite"
-	@echo "* test-examples: Validate all bundled challenge configurations"
 	@echo ""
 
 # Build beast
 build: swagger
-	@./scripts/build/build.sh
+	@BEAST_OUTPUT="$(BEAST_BIN)" ./scripts/build/build.sh
 
 # Run development environment
 dev: 
 	@echo "Starting development server for beast..."
-	@"$(AIR)"
+	@$(AIR)
 
 # Generate the API specification (not committed; embedded at build time).
 swagger:
@@ -37,19 +36,27 @@ swagger:
 	@rm -rf api/docs/swagger
 	@$(SWAG) init --dir api,core/database --generalInfo main.go --output api/docs --outputTypes json --parseInternal
 
-cmdref:
-	@$(GO) run ./cmd/beast cmdref
+cmdref: build
+	@rm -rf docs/cmdref
+	@"$(BEAST_BIN)" cmdref --reference-directory docs/cmdref
+	@sed -i '$${/^$$/d;}' docs/cmdref/*.md
 
 # Check go formatting
 check_format:
 	@echo "[*] Checking for formatting errors using gofmt"
 	@./scripts/build/check_gofmt.sh
 
-test: check_format swagger
+# Add more tests later on for this
+test: check_format
+	@echo "[*] Running unit tests"
 	@$(GO) test ./...
 
-test-examples:
-	@BEAST="$(GO_BIN)/beast" ./scripts/test/test_examples.sh
+test-race:
+	@echo "[*] Running race-enabled tests"
+	@$(GO) test -race ./...
+
+integration-test: build
+	@BEAST_RUN_INTEGRATION=1 ./scripts/test/test_examples.sh
 
 # Format code using gofmt
 format:
@@ -68,67 +75,11 @@ requirements:
 docs: swagger cmdref
 	@rm -rf site/
 	@echo ">>> Building Documentation"
-	@mkdocs build
+	@mkdocs build --strict
 	@python3 scripts/tools/swagger-docs.py
 
 installenv:
 	@echo 'Setting up environment for beast.'
 	@./scripts/installenv.sh
 
-.PHONY: build format test test-examples check_format docs installenv swagger
-
-# ── Docker Compose Targets ────────────────────────────────────────────────────
-# Usage: make up NAME=myctf
-#
-# NAME selects the Compose project for the PostgreSQL and Redis services.
-#
-# Targets:
-#   make up   NAME=<name>  — start PostgreSQL and Redis
-#   make down NAME=<name>  — stop and remove services
-#   make logs NAME=<name>  — tail PostgreSQL and Redis logs
-
-check-name:
-	@if [ -z "$(NAME)" ]; then \
-		echo "Error: NAME is required. Usage: make up NAME=myctf"; \
-		exit 1; \
-	fi
-	@if echo "$(NAME)" | grep -q "[[:space:]]"; then \
-		echo "Error: NAME must not contain spaces"; \
-		exit 1; \
-	fi
-
-check-config:
-	@if [ ! -f "config.toml" ]; then \
-		echo "Error: config.toml not found in current directory."; \
-		echo "Place your config.toml here (see _examples/example.config.toml)."; \
-		echo "Ensure psql_config.host = \"postgres\" for the compose network."; \
-		exit 1; \
-	fi
-
-BEAST_DIR = $(HOME)/.$(NAME)
-
-setup-beast-dir: check-name check-config
-	@echo "[*] Setting up $(BEAST_DIR)..."
-	@mkdir -p $(BEAST_DIR)/assets/logo
-	@mkdir -p $(BEAST_DIR)/assets/mailTemplates
-	@mkdir -p $(BEAST_DIR)/remote
-	@mkdir -p $(BEAST_DIR)/uploads
-	@mkdir -p $(BEAST_DIR)/secrets
-	@mkdir -p $(BEAST_DIR)/scripts
-	@mkdir -p $(BEAST_DIR)/staging
-	@mkdir -p $(BEAST_DIR)/cache
-	@mkdir -p $(BEAST_DIR)/logs
-	@cp config.toml $(BEAST_DIR)/config.toml
-	@echo "[*] Beast configuration prepared in $(BEAST_DIR)"
-
-up: check-name
-	@echo "[*] Starting PostgreSQL and Redis (project: $(NAME))..."
-	@docker compose --project-name "$(NAME)" up -d postgres redis
-
-down: check-name
-	@docker compose --project-name "$(NAME)" down
-
-logs: check-name
-	@docker compose --project-name "$(NAME)" logs -f postgres redis
-
-.PHONY: check-name check-config setup-beast-dir up down logs
+.PHONY: build cmdref format test test-race integration-test check_format docs installenv govet requirements swagger

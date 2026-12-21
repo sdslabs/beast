@@ -1,131 +1,38 @@
 package main
 
 import (
-	"errors"
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
 	"github.com/BurntSushi/toml"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
-	"io"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
-	"time"
 )
 
 var (
-	MINIMUM_MEMORY_LIMIT int64  = (1 << 23) /* a little over 6MB */
-	AUTHORIZED_KEYS_FILE string = filepath.Join(core.BEAST_GLOBAL_DIR, core.DEFAULT_AUTH_KEYS_FILE)
+	MINIMUM_MEMORY_LIMIT int64 = (1 << 23) /* a little over 6MB */
 
 	BEAST_GLOBAL_CONFIG string = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_CONFIG_FILE_NAME)
-
-	BEAST_EXAMPLE_DIRECTORY string = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_EXAMPLE_DIR)
-	BEAST_EXAMPLE_CONFIG    string = filepath.Join(BEAST_EXAMPLE_DIRECTORY, core.BEAST_EX_CONFIG_FILE_NAME)
 )
 
-func isNonInteractive() bool {
-	return NonInteractive || !term.IsTerminal(int(os.Stdin.Fd()))
-}
-
-func copySSHKey() error {
-	location, err := utils.PromptPublicKeyFile()
-	if err != nil {
-		return err
+func generateConfigSecret(size int) (string, error) {
+	secret := make([]byte, size)
+	if _, err := rand.Read(secret); err != nil {
+		return "", err
 	}
-
-	if location == "" {
-		log.Warnln("No public key file selected... aborting")
-		return nil
-	}
-
-	publicKeyFile, err := os.Open(location)
-	if err != nil {
-		return err
-	}
-	defer publicKeyFile.Close()
-
-	authorizedKeyFile, err := os.OpenFile(AUTHORIZED_KEYS_FILE, os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer authorizedKeyFile.Close()
-
-	_, err = io.Copy(authorizedKeyFile, publicKeyFile)
-	if err != nil {
-		return err
-	}
-
-	_, err = authorizedKeyFile.WriteString("\n\n")
-	if err != nil {
-		return err
-	}
-
-	log.Infoln(fmt.Sprintf("Added ssh key at %s", location))
-	return nil
-}
-
-func initAuthorizedKeysFile() error {
-	log.Infoln("Defaulting Authorized keys file:", AUTHORIZED_KEYS_FILE, "... can be changed later")
-
-	file, err := os.OpenFile(AUTHORIZED_KEYS_FILE, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
-	if err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-
-	if isNonInteractive() {
-		return nil
-	}
-
-	for utils.PromptBinary("Would you like to add a public key to the authorized_keys file?") {
-		err = copySSHKey()
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func downloadExampleBeastConfig() error {
-	log.Println("Downloading example config file from GitHub...")
-
-	response, err := http.Get("https://raw.githubusercontent.com/sdslabs/beast/master/_examples/example.config.toml")
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusOK {
-		return errors.New("error while downloading: " + response.Status)
-	}
-
-	err = os.MkdirAll(BEAST_EXAMPLE_DIRECTORY, 0755)
-	if err != nil {
-		return err
-	}
-
-	exampleConfig, err := os.Create(BEAST_EXAMPLE_CONFIG)
-	if err != nil {
-		return err
-	}
-	defer exampleConfig.Close()
-
-	_, err = io.Copy(exampleConfig, response.Body)
-	return err
+	return base64.RawURLEncoding.EncodeToString(secret), nil
 }
 
 func promptServerDetails(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		return
-	}
 	for utils.PromptBinary("Configure an available server?") {
 		var server config.AvailableServer
 
@@ -133,8 +40,15 @@ func promptServerDetails(configuration *config.BeastConfig) {
 		if server.Host == "" {
 			server.Host = core.LOCALHOST
 		}
-		server.Username = utils.PromptString("Enter Username")
-		server.SSHKeyPath = utils.PromptString("Enter SSH Key Path")
+		if server.Host != core.LOCALHOST && server.Host != core.LOCALHOST_IP {
+			server.Username = utils.PromptString("Enter SSH username")
+			server.SSHKeyPath = utils.PromptString("Enter SSH private key path (must be mode 0600)")
+			server.KnownHostsFile = utils.PromptString("Enter known_hosts path (leave empty for $HOME/.ssh/known_hosts)")
+		}
+		server.PortRange = utils.PromptString("Enter allocatable host port range (leave empty for 10000:20000)")
+		if server.PortRange == "" {
+			server.PortRange = "10000:20000"
+		}
 		server.Active = utils.PromptBinary("Enable this server?")
 
 		configuration.AvailableServers[server.Host] = server
@@ -142,23 +56,7 @@ func promptServerDetails(configuration *config.BeastConfig) {
 }
 
 func promptResourceLimits(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		if configuration.CPUShares <= 0 {
-			configuration.CPUShares = core.DEFAULT_CPU_SHARE
-		}
-		if configuration.CPUsLimit <= 0 {
-			configuration.CPUsLimit = core.DEFAULT_CPU_LIMIT
-		}
-		if configuration.PidsLimit <= 0 {
-			configuration.PidsLimit = core.DEFAULT_PIDS_LIMIT
-		}
-		if configuration.Memory < MINIMUM_MEMORY_LIMIT {
-			configuration.Memory = core.DEFAULT_MEMORY_LIMIT
-		}
-		return
-	}
-
-	configuration.CPUShares = utils.PromptInt64("Default CPU Share (must be over 6MB):", core.DEFAULT_CPU_SHARE)
+	configuration.CPUShares = utils.PromptInt64("Default CPU shares", core.DEFAULT_CPU_SHARE)
 	configuration.CPUsLimit = utils.PromptFloat32("Default CPU Limit", core.DEFAULT_CPU_LIMIT)
 	configuration.PidsLimit = utils.PromptInt64("Default PIDs Limit:", core.DEFAULT_PIDS_LIMIT)
 	configuration.Memory = utils.PromptInt64("Default Memory Limit:", core.DEFAULT_MEMORY_LIMIT)
@@ -170,9 +68,6 @@ func promptResourceLimits(configuration *config.BeastConfig) {
 }
 
 func promptRemoteRepository(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		return
-	}
 	for utils.PromptBinary("Configure a Remote Repository?") {
 		var remote config.GitRemote
 
@@ -180,7 +75,7 @@ func promptRemoteRepository(configuration *config.BeastConfig) {
 		remote.Active = utils.PromptBinary("Enable this repository?")
 		remote.RemoteName = utils.PromptString("Remote Repository Name")
 		remote.Branch = utils.PromptString("Remote Repository Branch")
-		remote.Secret = utils.PromptSecret("Remote Repository SSH Key")
+		remote.Secret = utils.PromptString("Path to remote repository SSH private key")
 
 		err := remote.ValidateGitConfig()
 		if err != nil {
@@ -194,24 +89,9 @@ func promptRemoteRepository(configuration *config.BeastConfig) {
 }
 
 func promptCompetitionDetails(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		if configuration.CompetitionInfo.Name == "" {
-			configuration.CompetitionInfo.Name = "Beast CTF"
-		}
-		if configuration.CompetitionInfo.TimeZone == "" {
-			configuration.CompetitionInfo.TimeZone = "UTC"
-		}
-		startTime := time.Now().UTC()
-		endTime := startTime.Add(24 * time.Hour)
-		if configuration.CompetitionInfo.StartingTime == "" {
-			configuration.CompetitionInfo.StartingTime = utils.FormatTime(startTime)
-		}
-		if configuration.CompetitionInfo.EndingTime == "" {
-			configuration.CompetitionInfo.EndingTime = utils.FormatTime(endTime)
-		}
+	if !utils.PromptBinary("Configure competition metadata?") {
 		return
 	}
-
 	configuration.CompetitionInfo.Name = utils.PromptString("Enter Competition Name")
 	configuration.CompetitionInfo.About = utils.PromptString("Enter Competition About Text")
 	configuration.CompetitionInfo.Prizes = utils.PromptString("Enter Competition Prizes Text")
@@ -230,10 +110,6 @@ func promptCompetitionDetails(configuration *config.BeastConfig) {
 		}
 
 		log.Errorln("Competition start time is after end time")
-		if isNonInteractive() {
-			endTime = startTime.Add(24 * time.Hour)
-			break
-		}
 	}
 
 	configuration.CompetitionInfo.StartingTime = utils.FormatTime(startTime)
@@ -241,9 +117,6 @@ func promptCompetitionDetails(configuration *config.BeastConfig) {
 }
 
 func promptNotificationWebhooks(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		return
-	}
 	for utils.PromptBinary("Configure a Notification Webhook?") {
 		var notification config.NotificationWebhook
 
@@ -255,32 +128,20 @@ func promptNotificationWebhooks(configuration *config.BeastConfig) {
 	}
 }
 
-func promptCacheConnectionDetails(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		if configuration.RedisConf.User == "" {
-			configuration.RedisConf.User = "beast"
-		}
-		if configuration.RedisConf.Password == "" {
-			configuration.RedisConf.Password = "beast"
-		}
-		if configuration.RedisConf.Host == "" {
-			configuration.RedisConf.Host = core.LOCALHOST
-		}
-		if configuration.RedisConf.Port == "" {
-			configuration.RedisConf.Port = "6379"
-		}
-		configuration.RedisConf.ApplyEnvOverrides()
-		return
-	}
-
+func promptCacheConnectionDetails(configuration *config.BeastConfig) error {
 	configuration.RedisConf.User = utils.PromptString("Enter Redis User Name (this user will be created if does not exist)... leaving it empty will default it to beast")
 	if configuration.RedisConf.User == "" {
 		configuration.RedisConf.User = "beast"
 	}
 
-	configuration.RedisConf.Password = utils.PromptSecret(fmt.Sprintf("Enter Redis User %s Password... leaving it empty will default it to beast", configuration.RedisConf.User))
+	configuration.RedisConf.Password = utils.PromptSecret(fmt.Sprintf("Enter Redis user %s password (leave empty to generate one)", configuration.RedisConf.User))
 	if configuration.RedisConf.Password == "" {
-		configuration.RedisConf.Password = "beast"
+		password, err := generateConfigSecret(32)
+		if err != nil {
+			return err
+		}
+		configuration.RedisConf.Password = password
+		log.Info("Generated a Redis password in the private Beast configuration")
 	}
 
 	configuration.RedisConf.Host = utils.PromptString("Enter Redis Host Name, leave empty for localhost")
@@ -289,35 +150,18 @@ func promptCacheConnectionDetails(configuration *config.BeastConfig) {
 	}
 
 	configuration.RedisConf.Port = strconv.FormatInt(utils.PromptInt64("Enter Redis Port", 6379), 10)
-
-	log.Infoln("Setting Redis DB to 0...")
-	configuration.RedisConf.DB = 0
-}
-
-func promptDatabaseConnectionDetails(configuration *config.BeastConfig) {
-	if isNonInteractive() {
-		if configuration.PsqlConf.User == "" {
-			configuration.PsqlConf.User = "beast"
-		}
-		if configuration.PsqlConf.Dbname == "" {
-			configuration.PsqlConf.Dbname = "beast"
-		}
-		if configuration.PsqlConf.Password == "" {
-			configuration.PsqlConf.Password = "beast"
-		}
-		if configuration.PsqlConf.Host == "" {
-			configuration.PsqlConf.Host = core.LOCALHOST
-		}
-		if configuration.PsqlConf.Port == "" {
-			configuration.PsqlConf.Port = "5432"
-		}
-		if configuration.PsqlConf.SslMode == "" {
-			configuration.PsqlConf.SslMode = "disable"
-		}
-		configuration.PsqlConf.ApplyEnvOverrides()
-		return
+	configuration.RedisConf.TLS = utils.PromptBinary("Use TLS for Redis?")
+	if configuration.RedisConf.TLS {
+		configuration.RedisConf.CAFile = utils.PromptString("Redis CA certificate path (empty uses system roots)")
+		configuration.RedisConf.ServerName = utils.PromptString("Redis TLS server name (empty uses host)")
 	}
 
+	log.Infoln("Setting Redis DB to 0...")
+	configuration.RedisConf.Db = 0
+	return nil
+}
+
+func promptDatabaseConnectionDetails(configuration *config.BeastConfig) error {
 	configuration.PsqlConf.User = utils.PromptString("Enter Postgres User Name (this user will be created if does not exist)... leaving it empty will default it to beast")
 	if configuration.PsqlConf.User == "" {
 		configuration.PsqlConf.User = "beast"
@@ -328,9 +172,14 @@ func promptDatabaseConnectionDetails(configuration *config.BeastConfig) {
 		configuration.PsqlConf.Dbname = "beast"
 	}
 
-	configuration.PsqlConf.Password = utils.PromptSecret(fmt.Sprintf("Enter Postgres User %s Password... leaving it empty will default it to beast", configuration.PsqlConf.User))
+	configuration.PsqlConf.Password = utils.PromptSecret(fmt.Sprintf("Enter Postgres user %s password (leave empty to generate one)", configuration.PsqlConf.User))
 	if configuration.PsqlConf.Password == "" {
-		configuration.PsqlConf.Password = "beast"
+		password, err := generateConfigSecret(32)
+		if err != nil {
+			return err
+		}
+		configuration.PsqlConf.Password = password
+		log.Info("Generated a PostgreSQL password in the private Beast configuration")
 	}
 
 	configuration.PsqlConf.Host = utils.PromptString("Enter Postgres Host Name, leave empty for localhost")
@@ -343,86 +192,86 @@ func promptDatabaseConnectionDetails(configuration *config.BeastConfig) {
 		"allow",
 		"prefer",
 		"require",
+		"verify-ca",
+		"verify-full",
 	})
+	if configuration.PsqlConf.SslMode == "verify-ca" || configuration.PsqlConf.SslMode == "verify-full" {
+		configuration.PsqlConf.SSLRootCert = utils.PromptString("Postgres root CA certificate path")
+	}
+	return nil
 }
 
-func promptBeastConfiguration(configuration *config.BeastConfig) {
+func promptBeastConfiguration(configuration *config.BeastConfig) error {
 	promptServerDetails(configuration)
 	promptResourceLimits(configuration)
 	promptRemoteRepository(configuration)
 	promptCompetitionDetails(configuration)
 	promptNotificationWebhooks(configuration)
-	promptCacheConnectionDetails(configuration)
-	promptDatabaseConnectionDetails(configuration)
+	if err := promptCacheConnectionDetails(configuration); err != nil {
+		return err
+	}
+	return promptDatabaseConnectionDetails(configuration)
 }
 
 func tryCopyExampleConfig() error {
-	var configuration config.BeastConfig
-
-	if _, err := os.Stat(BEAST_EXAMPLE_CONFIG); os.IsNotExist(err) {
-		log.Println("No example config file found...")
-
-		localExample := filepath.Join("_examples", core.BEAST_EX_CONFIG_FILE_NAME)
-		if localData, localErr := os.ReadFile(localExample); localErr == nil {
-			if mkErr := os.MkdirAll(BEAST_EXAMPLE_DIRECTORY, 0755); mkErr == nil {
-				_ = os.WriteFile(BEAST_EXAMPLE_CONFIG, localData, 0644)
-			}
-		} else if dlErr := downloadExampleBeastConfig(); dlErr != nil {
-			log.Warnf("Could not download example config (%v); generating built-in defaults", dlErr)
-		}
-	}
-
-	if data, err := os.ReadFile(BEAST_EXAMPLE_CONFIG); err == nil {
-		log.Println("Reading example config file at", BEAST_EXAMPLE_CONFIG)
-		if _, decErr := toml.Decode(string(data), &configuration); decErr != nil {
-			log.Warnf("Example config at %s is incompatible (%v); using built-in defaults", BEAST_EXAMPLE_CONFIG, decErr)
-			configuration = config.BeastConfig{}
-		}
-	}
-
-	if configuration.JWTSecret == "" {
-		configuration.JWTSecret = "change_this_jwt_secret"
-	}
-	if configuration.BeastStaticUrl == "" {
-		configuration.BeastStaticUrl = "http://localhost:8080"
-	}
-	if len(configuration.AvailableServers) == 0 {
-		configuration.AvailableServers = map[string]config.AvailableServer{
-			core.LOCALHOST: {
-				Name:      core.LOCALHOST,
-				Host:      core.LOCALHOST,
-				Active:    true,
-				PortRange: fmt.Sprintf("%d:%d", core.ALLOWED_MIN_PORT_VALUE, core.ALLOWED_MAX_PORT_VALUE),
-			},
-		}
-	}
-	configuration.InstanceConfig.Validate()
-
-	promptBeastConfiguration(&configuration)
-
-	file, err := os.Create(BEAST_GLOBAL_CONFIG)
+	jwtSecret, err := generateConfigSecret(48)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-
-	encoder := toml.NewEncoder(file)
-	if err = encoder.Encode(configuration); err != nil {
+	configuration := config.BeastConfig{
+		AllowedBaseImages: []string{"ubuntu:24.04", "debian:bookworm"},
+		AvailableServers: map[string]config.AvailableServer{
+			core.LOCALHOST: {Host: core.LOCALHOST, Active: true, PortRange: "10000:20000"},
+		},
+		JWTSecret:       jwtSecret,
+		TickerFrequency: core.DEFAULT_TICKER_FREQUENCY,
+		CPUShares:       core.DEFAULT_CPU_SHARE,
+		CPUsLimit:       core.DEFAULT_CPU_LIMIT,
+		Memory:          core.DEFAULT_MEMORY_LIMIT,
+		PidsLimit:       core.DEFAULT_PIDS_LIMIT,
+		PsqlConf:        config.PsqlConfig{User: "beast", Dbname: "beast", Host: core.LOCALHOST, Port: "5432", SslMode: "disable"},
+		RedisConf:       config.RedisConfig{User: "beast", Host: core.LOCALHOST, Port: "6379"},
+		InstanceConfig:  config.InstanceConfig{DefaultExpiration: 300, MaxExtension: 600, MaxInstancesPerUser: 3},
+		ServerConfig: config.ServerConfig{
+			TLSCertFile: filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SECRETS_DIR, "tls.crt"),
+			TLSKeyFile:  filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SECRETS_DIR, "tls.key"),
+		},
+	}
+	if err := promptBeastConfiguration(&configuration); err != nil {
 		return err
 	}
+	if err := ensureLocalTLSCertificate(); err != nil {
+		return err
+	}
+	if err := configuration.ValidateConfig(); err != nil {
+		return fmt.Errorf("validate generated configuration: %w", err)
+	}
 
-	return nil
+	var encoded bytes.Buffer
+	if err := toml.NewEncoder(&encoded).Encode(configuration); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(BEAST_GLOBAL_CONFIG, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if err := file.Chmod(0600); err != nil {
+		file.Close()
+		return err
+	}
+	if _, err := file.Write(encoded.Bytes()); err != nil {
+		file.Close()
+		_ = os.Remove(BEAST_GLOBAL_CONFIG)
+		return err
+	}
+	return file.Close()
 }
 
 func initBeastConfig() error {
-	if err := os.MkdirAll(core.BEAST_GLOBAL_DIR, 0755); err != nil {
-		return err
-	}
-	if err := initAuthorizedKeysFile(); err != nil {
-		return err
-	}
-
-	if _, err := os.Stat(BEAST_GLOBAL_CONFIG); os.IsNotExist(err) {
+	if _, err := os.Lstat(BEAST_GLOBAL_CONFIG); os.IsNotExist(err) {
+		if err := initDirectories(); err != nil {
+			return err
+		}
 		return tryCopyExampleConfig()
 	} else if err != nil {
 		return err
@@ -435,14 +284,15 @@ func initBeastConfig() error {
 var configCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Run interactive beast configuration setup",
-	Long:  "Creates the default Authorized Keys File and Global Beast Config file while prompting the user interactively whenever needed.",
+	Long:  "Creates the global Beast config file while prompting the user interactively whenever needed.",
 
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := initBeastConfig(); err != nil {
 			return fmt.Errorf("initialize Beast configuration: %w", err)
 		}
 
-		log.Infof("Beast global config file initialized at %s", BEAST_GLOBAL_CONFIG)
+		log.Infoln(fmt.Sprintf("Beast global config file initiliazed at %s", BEAST_GLOBAL_CONFIG))
 		return nil
 	},
 }

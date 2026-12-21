@@ -1,23 +1,40 @@
 # Architecture
 
-Beast exposes a Gin HTTP API and a Cobra CLI. Both use the same challenge manager. PostgreSQL holds users, challenges, submissions, scoring, and deployment records. Redis holds cache entries, active instances, expiration markers, and port reservations.
+## Controller
 
-## API groups
+The Beast process owns the HTTPS API, scheduler, bounded worker queue, health/instance reconcilers, PostgreSQL pool, Redis client, and remote-worker registry. A filesystem lock prevents two controllers from using the same local state directory. Shutdown drains controller-owned goroutines and connections but intentionally leaves deployed challenges running.
 
-| Prefix | Purpose |
-| --- | --- |
-| `/auth` | Registration, password login, OTP verification, and recovery. |
-| `/api/manage` | Deployment, lifecycle actions, verification, uploads, and logs. |
-| `/api/info`, `/api/status` | Challenge details, public assets, hints, submissions, rankings, and deployment status. |
-| `/api/check`, `/api/submit` | Run an instance checker or submit a flag. |
-| `/api/instances` | Create, inspect, extend, and delete a user's instances. |
-| `/api/notification` | List, manage, and stream competition announcements. |
-| `/api/config`, `/api/remote`, `/api/admin` | Administrator operations for configuration, Git, competition data, and instances. |
+## Durable and coordination state
 
-## Deployment pipeline
+PostgreSQL is the durable source for users, challenge metadata, ownership, submissions, scores, runtime identifiers, and deployed ports. Critical submission and dynamic-flag transitions use transactions, row locks, and unique indexes. Ports are unique per deployment server.
 
-The manager validates the challenge, stages its configuration and build context, builds Docker images or prepares a Compose project, and deploys shared workloads. Static challenges stage assets without starting a challenge container. Instanced challenges prepare their artifacts during deployment and start the workload when a user requests an instance.
+Redis stores namespaced coordination data, port allocation, cached metadata, and expiring instance markers. Atomic Lua/pipeline operations protect shared updates. Expiry notifications accelerate cleanup, while periodic reconciliation is the fallback.
 
-The API queues deployment actions and returns an acknowledgment. Workers run the pipeline and update status. The CLI waits for the result of a normal challenge action. Beast talks to the local Docker daemon or executes Docker commands on a configured remote host over SSH.
+## Deployment workers
 
-![Deployment pipeline](res/deployment-pipeline.png)
+Challenges run on the local Docker daemon or active SSH workers. Worker selection is round-robin. Remote host keys are verified from `known_hosts`; unavailable active workers fail startup rather than silently reducing capacity.
+
+Challenge runtimes have CPU, memory, and PID limits. Authors choose the image user and command in a Dockerfile or Compose definition. Build instructions execute with Docker authority.
+
+## Request and task flow
+
+1. TLS and request-size limits are applied.
+2. Authentication establishes JWT claims and role middleware.
+3. Ownership checks authorize challenge-specific management operations.
+4. Strict configuration/path validation runs before staging.
+5. Work enters a bounded, de-duplicating queue.
+6. The selected local/remote runtime performs build or lifecycle work.
+7. Completion and failures are recorded and returned/logged; database state changes are transactional where multiple relations must move together.
+
+Scheduled tasks never overlap with themselves. Health probes use timeouts, verify HTTPS certificates, reject redirects, and bound response bodies.
+
+## Static service
+
+Static challenge content is copied to normalized public directories. A digest-pinned `nginx-unprivileged` image runs as UID 101 and receives only per-challenge read-only mounts, never the whole staging tree. The service listens on container port 8080 and is published on host port 8034; production deployments should terminate public TLS in front of it.
+
+## Trust boundaries
+
+- API users are untrusted; inputs, body sizes, filenames, archive entries, and authorization are validated.
+- Challenge authors are trusted to supply build code, but paths and dangerous Compose runtime controls are constrained.
+- Docker and remote SSH credentials are highly privileged and must be protected as root-equivalent.
+- PostgreSQL, Redis, Git, SMTP, and webhook networks are external trust boundaries and require authenticated, verified transport when remote.

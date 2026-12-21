@@ -1,17 +1,13 @@
 [author]
 name = "fristonio"
 email = "contact+fristonio@sdslabs.co.in"
-ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl example@beast"
 
 [challenge.metadata]
 name = "web-php-mysql"
 flag = "CTF{sample_flag}"
-type = "web"
-description = "A PHP 8.2 web challenge interacting with MySQL database."
-difficulty = "medium"
+type = "web:php:8.2:cli"
 points = 200
 maxAttemptLimit = 10
-tags = ["web", "php", "sql"]
 
 [[challenge.metadata.hints]]
 text = "simple_hint_1"
@@ -21,11 +17,13 @@ points = 10
 text = "simple_hint_2"
 points = 20
 
+
 [challenge.env]
 docker_compose = "docker-compose.yml"
+default_port_var = "APP_PORT"
 
 [resource]
-cpu_shares = 1024
+cpu_shares = 512
 memory_limit = 536870912
 pids_limit = 100
 cpuslimit = 0.25

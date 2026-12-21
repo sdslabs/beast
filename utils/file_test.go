@@ -6,59 +6,137 @@ import (
 	"testing"
 )
 
-func TestCopyFileSelfAndTruncate(t *testing.T) {
-	tmp := t.TempDir()
-	src := filepath.Join(tmp, "a.txt")
-	if err := os.WriteFile(src, []byte("hello world"), 0644); err != nil {
+func TestResolvePathWithinRejectsTraversal(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "challenge")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(parent, "secret")
+	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Self-copy should be a safe no-op and preserve content.
-	if err := CopyFile(src, src); err != nil {
-		t.Fatalf("self CopyFile failed: %v", err)
-	}
-	got, err := os.ReadFile(src)
-	if err != nil || string(got) != "hello world" {
-		t.Fatalf("unexpected self-copy content %q, err=%v", string(got), err)
-	}
-
-	// Overwriting a longer destination file with a shorter source should truncate cleanly.
-	dst := filepath.Join(tmp, "b.txt")
-	if err := os.WriteFile(dst, []byte("very long previous content"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := CopyFile(src, dst); err != nil {
-		t.Fatalf("CopyFile overwrite failed: %v", err)
-	}
-	gotDst, err := os.ReadFile(dst)
-	if err != nil || string(gotDst) != "hello world" {
-		t.Fatalf("unexpected overwritten content %q, err=%v", string(gotDst), err)
+	if _, err := ResolvePathWithin(root, "../secret"); err == nil {
+		t.Fatal("expected traversal to be rejected")
 	}
 }
 
-func TestCopyDirectoryPreventsSelfRecursion(t *testing.T) {
-	tmp := t.TempDir()
-	src := filepath.Join(tmp, "src")
-	if err := os.MkdirAll(filepath.Join(src, "nested"), 0755); err != nil {
+func TestResolvePathWithinRejectsEscapingSymlink(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "challenge")
+	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(src, "nested", "file.txt"), []byte("data"), 0644); err != nil {
+	outside := filepath.Join(parent, "secret")
+	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := CopyDirectory(src, src); err == nil {
-		t.Fatal("expected error when copying directory into itself")
+	if _, err := ResolvePathWithin(root, "link"); err == nil {
+		t.Fatal("expected escaping symlink to be rejected")
 	}
-	if err := CopyDirectory(src, filepath.Join(src, "static")); err == nil {
-		t.Fatal("expected error when copying directory into its subdirectory")
+}
+
+func TestResolvePathWithinAcceptsContainedPath(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "nested", "file")
+	if err := os.Mkdir(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
 	}
 
-	dst := filepath.Join(tmp, "dst")
-	if err := CopyDirectory(src, dst); err != nil {
-		t.Fatalf("valid CopyDirectory failed: %v", err)
+	resolved, err := ResolvePathWithin(root, "nested/file")
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err := os.ReadFile(filepath.Join(dst, "nested", "file.txt"))
-	if err != nil || string(got) != "data" {
-		t.Fatalf("unexpected copied content %q, err=%v", string(got), err)
+	if resolved != file {
+		t.Fatalf("resolved %q, want %q", resolved, file)
+	}
+}
+
+func TestValidateSecretFileRequiresPrivateRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret")
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateSecretFile(path); err == nil {
+		t.Fatal("expected insecure permissions error")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateSecretFile(path); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(dir, "link")
+	if err := os.Symlink(path, symlink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateSecretFile(symlink); err == nil {
+		t.Fatal("expected symlink error")
+	}
+}
+
+func TestExpandHomePathOnlyExpandsHomePrefix(t *testing.T) {
+	t.Setenv("HOME", "/tmp/beast-home")
+	for _, input := range []string{"~/secret", "$HOME/secret", "${HOME}/secret"} {
+		got, err := ExpandHomePath(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != "/tmp/beast-home/secret" {
+			t.Fatalf("ExpandHomePath(%q) = %q", input, got)
+		}
+	}
+	got, err := ExpandHomePath("$UNTRUSTED/secret")
+	if err != nil || got != "$UNTRUSTED/secret" {
+		t.Fatalf("unexpected arbitrary expansion: %q, %v", got, err)
+	}
+}
+
+func TestCopyDirectoryRejectsSymlinks(t *testing.T) {
+	source := t.TempDir()
+	target := filepath.Join(t.TempDir(), "copied")
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("host secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(source, "asset")); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyDirectory(source, target); err == nil {
+		t.Fatal("expected symlink rejection")
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("partial destination was not removed: %v", err)
+	}
+}
+
+func TestCopyFileRefusesExistingDestination(t *testing.T) {
+	directory := t.TempDir()
+	source := filepath.Join(directory, "source")
+	destination := filepath.Join(directory, "destination")
+	if err := os.WriteFile(source, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destination, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyFile(source, destination); err == nil {
+		t.Fatal("expected existing destination error")
+	}
+	contents, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(contents) != "keep" {
+		t.Fatalf("destination was overwritten: %q", contents)
 	}
 }

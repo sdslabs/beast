@@ -1,65 +1,103 @@
-# Setting up Beast
+# Setup
 
-## Build and start
+## Host assumptions
 
-Run Beast on a Linux host with Docker, the Docker Compose plugin, and access to PostgreSQL and Redis. Building from source requires Go 1.23 or newer. Install the PostgreSQL client tools for database maintenance commands.
+Beast is supported on Linux and requires Go 1.23+, Docker Engine, Git, Make, PostgreSQL, and Redis. Install them from trusted packages. `scripts/installenv.sh` verifies Go, Git, Make, and a usable Docker daemon; it deliberately does not install packages or alter system services.
 
-From the repository root, build Beast and start the development dependencies.
+Docker control is root-equivalent. Use a dedicated Beast account and host/VM, keep the management API private, and do not share that account with untrusted users.
 
-```sh
+## Build
+
+```bash
+git clone https://github.com/sdslabs/beastv4.git
+cd beastv4
+./scripts/installenv.sh
 make build
-test -e .env || cp sample.env .env
-# Edit .env to set credentials and connection details before starting the services.
-make up NAME=myctf
+beast version
 ```
 
-The build installs `beast` in the directory reported by `go env GOBIN`, or in `bin` under the first entry reported by `go env GOPATH`. Add that directory to your `PATH`. The build also checks the host tools used for SSH to challenge containers.
+Set `BEAST_OUTPUT=/absolute/path/beast` when a location other than `$(go env GOPATH)/bin/beast` is desired.
 
-```sh
-beast config --non-interactive
-# Review ~/.beast/config.toml and set a unique jwt_secret.
-beast init --non-interactive
-beast run
+## PostgreSQL and Redis
+
+Create or select PostgreSQL and Redis services before initialization. Beast can provision its application database/user and Redis ACL user, but it needs administrator credentials during `beast init`.
+
+For loopback-only development, PostgreSQL may use `sslmode = "disable"` and Redis may use `tls = false`. For any non-loopback address:
+
+- PostgreSQL must use `sslmode = "verify-full"` and `sslrootcert` must identify a readable CA bundle.
+- Redis must use `tls = true`; configure `ca_file` when the service CA is not in system roots and `server_name` when it differs from the host.
+
+Beast stores only its own keys under `beast:*` and creates a command-scoped Redis ACL. Do not reuse the configured application credentials as datastore administrator credentials.
+
+## Initialize
+
+The recommended interactive path is:
+
+```bash
+beast init
 ```
 
-`config` prepares the global config and the Beast authorized-keys file. `init` also prepares the data directories and checks Docker, PostgreSQL, and Redis. Non-interactive setup skips the administrative-user prompt. Use `beast create-admin` to create an administrator.
+Initialization:
 
-`make up` starts PostgreSQL and Redis. Use `make logs NAME=myctf` to see their logs and `make down NAME=myctf` to stop the Compose project. The API defaults to port 5005. Pass `beast run --port 5505` to change it.
+1. Creates `$HOME/.beast` and private subdirectories with mode `0700`.
+2. Creates a mode-`0600` configuration and prompts for datastore, worker, resource, and competition settings.
+3. Generates a localhost-only development certificate when the default TLS files are both absent.
+4. Checks Docker, provisions the Redis ACL and PostgreSQL database, runs schema migrations, and optionally creates an administrator.
 
-## Global configuration
+For a pre-generated configuration:
 
-Start with the example config in `_examples/example.config.toml` or generate one with `beast config`. Beast reads `~/.beast/config.toml` and accepts environment overrides. It loads `.env` from the working directory and `~/.beast/.env`, in that order, for variables absent from the process environment.
+```bash
+./setup.sh
+$EDITOR "$HOME/.beast/config.toml"
+beast init
+```
 
-| TOML setting | What it controls |
-| --- | --- |
-| `[psql_config]` | PostgreSQL host, port, user, password, database name, and SSL mode. Overrides use `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `POSTGRES_SSLMODE`. |
-| `[redis_config]` | Redis connection and ACL credentials. Overrides use `REDIS_HOST`, `REDIS_PORT`, `REDIS_USER`, `REDIS_PASSWORD`, `REDIS_DEFAULT_PASSWORD`, and `REDIS_DB`. |
-| `jwt_secret` | Secret used to sign API tokens. Set a unique value for each deployment. |
-| `[available_servers.<name>]` | Deployment host, SSH connection details for remote hosts, and a host `port_range` such as `10000:20000`. Ranges are inclusive and must stay within 10000–20000. |
-| `[[remote]]` | Git repository URL, name, branch, and SSH key path when needed. Set `active = true` to enable it. |
-| `[instance_config]` | Default expiration and maximum extension in seconds, plus the concurrent instance limit per user. |
-| `[competition_info]` | Competition name, schedule, presentation, and scoring mode. Use the date and timezone format shown in the example config. |
-| `[[notification_webhooks]]` | Active Slack or Discord webhooks for deployment events. |
-| `[mail_config]` | SMTP host, port, sender, and optional password for email verification and password reset. Overrides use `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and `SMTP_PASSWORD`. SMTP TLS verifies the server certificate. |
-| `health_prober`, `ticker_frequency` | Enables periodic health checks and sets their interval in seconds. |
-| `remote_sync_period` | Duration between Git syncs when `beast run --periodic-sync` is enabled. |
-| `authorized_keys_file`, `scripts_dir` | Host authorized-keys file and directory for generated SSH scripts. |
-| `beast_static_url` | Base URL for the optional standalone static server. |
+`setup.sh` creates unique JWT/PostgreSQL/Redis secrets and builds Beast. It does not install, start, or reconfigure external services. It never overwrites an existing configuration.
 
-For a host-installed Beast using the Compose dependencies, use `localhost` or `127.0.0.1` with their published ports. For Beast running on the same Compose network, use the service names `postgres` and `redis` with their container ports.
+For production, replace the generated localhost certificate with a certificate issued for the deployed hostname. The certificate may be public; the key must be a non-symlink regular file with mode `0600`.
 
-`LOG_HTTP_PAYLOADS=true` enables bounded text payload previews on eligible routes. Sensitive routes omit payloads. HTTP error metadata is logged with payload logging disabled.
+## Important configuration controls
 
-## Docker host and static server
+Use `_examples/example.config.toml` as the annotated reference.
 
-Local deployments use the Docker daemon selected by the environment or Docker context. When running Beast in a container, give it access to the daemon and set `BEAST_HOST_DIR` to the host path backing the mounted Beast data directory if the host and container paths differ.
+- `config.toml` must be a non-symlink regular file with mode `0600`.
+- `jwt_secret` must be unique and at least 32 bytes.
+- `allowed_origins` is an explicit CORS allowlist. Use HTTPS except for loopback development.
+- Default CPU, memory, PID, and CPU-count values are also maximum per-challenge overrides.
+- Every active worker needs a non-overlapping host `port_range` on that worker.
+- Remote workers require a mode-`0600` SSH key and a trusted `known_hosts` file. Beast never accepts an unknown host key automatically.
+- Active Git remotes accept SSH URLs only and require a mode-`0600` key.
+- Active webhooks must be official HTTPS Slack or Discord webhook URLs.
 
-If `beast init` reports an unreachable Docker daemon, use `docker context ls` to find the selected context. On Linux, if `docker --context default info` confirms the native daemon is running, set `DOCKER_CONTEXT=default` in the repository's `.env` or in `~/.beast/.env`.
+Remote SSH users need access to Docker on their worker. That permission is root-equivalent; use a dedicated account and key. Beast runs argument-quoted commands and stores remote staging data under the SSH user's `~/.beast` directory.
 
-Instanced Compose challenges require `hydra-net`. Run `scripts/provision/hydra-net-setup.sh` on the Docker host to provision the network and firewall rules. See the [challenge configuration reference](ChallConfig.md#instanced-compose-ssh).
+## Run
 
-Beast can serve staged public assets through its API. You can also run the separate Nginx image built by `make requirements`. The standalone server serves assets at `/static/<challenge>/<asset>`.
+```bash
+beast run --health-probe
+```
 
-## Data and maintenance
+The default listener is `https://0.0.0.0:5005`. Restrict it with host firewall/security-group rules or a trusted reverse proxy. API documentation is available at `https://<host>:5005/api/docs/index.html`.
 
-PostgreSQL stores persistent competition and deployment data. Redis stores cache data, live instance state, and port reservations. Files under `~/.beast` include configuration, cloned remotes, staged challenges, public assets, and backups. Use the CLI to back up and restore PostgreSQL and Redis. Restore the matching staged files separately when you need to recover deployment artifacts.
+Optional run controls include `--auto-deploy`, `--periodic-sync`, `--no-cache`, `--port`, and `--default-author-password-file`. The password file must be a non-symlink regular file with mode `0600` and contain 12–128 bytes.
+
+## Static assets
+
+Build the pinned unprivileged Nginx image with:
+
+```bash
+make requirements
+```
+
+Deploy it through the authenticated management API. Beast mounts only each challenge's normalized static directory read-only and publishes the container on host port `8034`. Put a TLS reverse proxy in front of that port and configure `beast_static_url` to the public HTTPS origin. No htpasswd file is used.
+
+## Stop and remove local state
+
+```bash
+./scripts/teardown.sh
+./scripts/teardown.sh --purge-data
+```
+
+Teardown obtains or verifies the controller lock before signaling a same-user Beast process. Normal shutdown preserves deployed challenges. `--purge-data` removes local `$BEAST_HOME` (default `$HOME/.beast`) only; PostgreSQL and Redis data are not removed.
+
+Back up the PostgreSQL database and Redis state before destructive reset/restore commands. Those CLI commands require `--yes`.

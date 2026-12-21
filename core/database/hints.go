@@ -16,15 +16,14 @@ type Hint struct {
 }
 
 type UserHint struct {
-	ID     uint `gorm:"primaryKey"`
-	UserID uint `gorm:"not null;uniqueIndex:idx_user_hints_user_hint"`
-	User   User `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	UserID uint
+	User   User `gorm:"foreignKey:UserID"`
 
-	HintID uint `gorm:"not null;uniqueIndex:idx_user_hints_user_hint"`
-	Hint   Hint `gorm:"references:HintID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	HintID uint
+	Hint   Hint `gorm:"foreignKey:HintID"`
 
-	ChallengeID uint      `gorm:"not null"`
-	Challenge   Challenge `gorm:"foreignKey:ChallengeID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	ChallengeID uint
+	Challenge   Challenge `gorm:"foreignKey:ChallengeID"`
 
 	CreatedAt time.Time
 }
@@ -47,8 +46,8 @@ func CreateHintEntry(hint *Hint) error {
 }
 
 func GetHintByID(hintID uint) (*Hint, error) {
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Begin()
 	if tx.Error != nil {
@@ -74,8 +73,8 @@ func GetHintByID(hintID uint) (*Hint, error) {
 
 // checks if user has already taken the hint
 func UserHasTakenHint(userID, hintID uint) (bool, error) {
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Begin()
 	if tx.Error != nil {
@@ -157,8 +156,8 @@ func QueryHintsTaken(userID, challengeID uint) ([]Hint, error) {
 	var userHints []UserHint
 	var hints []Hint
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Where("user_id = ? AND challenge_id = ?", userID, challengeID).Find(&userHints)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -189,8 +188,8 @@ func QueryHintsTaken(userID, challengeID uint) ([]Hint, error) {
 func QueryHintsByChallengeID(challengeID uint) ([]Hint, error) {
 	var hints []Hint
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	if err := Db.Where("challenge_id = ?", challengeID).Find(&hints).Error; err != nil {
 		return nil, err

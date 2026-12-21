@@ -3,14 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
-	"sync"
 
 	"github.com/sdslabs/beastv4/core"
-	"github.com/sdslabs/beastv4/core/cache"
-	"github.com/sdslabs/beastv4/core/config"
-	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/core/utils"
 	wpool "github.com/sdslabs/beastv4/pkg/workerpool"
@@ -24,111 +19,86 @@ var challengeCmd = &cobra.Command{
 	Long:  "Performs actions like : deploy, undeploy, redeploy, purge to the challs",
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		config.InitConfig()
-		database.Init()
-		cache.Init()
-
-		// Since action is already verfied to exist it does not make sense to check
-		// its existence here therefore we directly parse the action from the command.
 		action := args[0]
-		noCache, _ := cmd.Flags().GetBool("no-cache")
-		if noCache && (action == core.MANAGE_ACTION_DEPLOY || action == core.MANAGE_ACTION_REDEPLOY) {
-			config.NoCache = noCache
-		} else if noCache {
-			log.Errorf("no-cache flag is available only for \"deploy\" and \"redeploy\" actions")
-			os.Exit(1)
+		if NoCache && action != core.MANAGE_ACTION_DEPLOY {
+			return fmt.Errorf("no-cache flag is available only for deploy")
 		}
 
 		if action == core.MANAGE_ACTION_SHOW {
-
-			if AllChalls {
-				errors := utils.ShowAllChallenges()
-
-				if len(errors) > 0 {
-					for _, err := range errors {
-						log.Errorf("The following errors occurred: %s", err.Error())
-					}
-					os.Exit(1)
-				}
-
-			} else if Tag != "" {
-				errors := utils.ShowTagRelatedChallenges(Tag)
-
-				if len(errors) > 0 {
-					for _, err := range errors {
-						log.Errorf("The following errors occurred: %s", err.Error())
-					}
-					os.Exit(1)
-				}
-			} else {
-				if len(args) == 1 {
-					log.Errorf("Provide chall name")
-					os.Exit(1)
-				}
-
-				errors := utils.ShowChallengeByName(args[1])
-				if len(errors) > 0 {
-					for _, err := range errors {
-						log.Errorf("The following errors occurred: %s", err.Error())
-					}
-					os.Exit(1)
-				}
-
+			cleanup, err := initializeCLIRuntime(false, false)
+			if err != nil {
+				return err
 			}
-
-			return nil
+			defer cleanup()
+			return showChallenges(args)
 		}
 
 		challAction, ok := manager.ChallengeActionHandlers[action]
 		if !ok {
-			log.Errorf("No action %s exists", action)
-			os.Exit(1)
+			return fmt.Errorf("no challenge action %q exists", action)
 		}
+		cleanup, err := initializeCLIRuntime(true, true)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
 
-		// Handle local directory deployment separately.
 		if LocalDirectory != "" {
 			if action != core.MANAGE_ACTION_DEPLOY {
-				log.Errorf("Only deploy action is available for the challenge with local directory")
-				os.Exit(1)
+				return fmt.Errorf("local-directory is available only for deploy")
 			}
-
-			return manager.StartDeployPipeline(LocalDirectory, false, false, config.NoCache)
+			return manager.StartDeployPipeline(LocalDirectory, false, false, NoCache)
 		}
 
-		completionChannel := make(chan bool, 1)
-		var errorMu sync.Mutex
-		var workerErr error
+		completion := make(chan bool, 1)
+		manager.Q = wpool.InitQueue(core.MAX_QUEUE_SIZE, completion)
+		manager.Q.StartWorkers(&manager.Worker{})
+		defer manager.Q.Stop()
 
-		manager.Q = wpool.InitQueue(core.MAX_QUEUE_SIZE, completionChannel)
-		manager.Q.StartWorkers(&manager.Worker{OnError: func(err error) {
-			errorMu.Lock()
-			defer errorMu.Unlock()
-			workerErr = errors.Join(workerErr, err)
-		}})
-
-		var requestErr error
 		if AllChalls {
-			errstrings := manager.HandleAll(action, core.BEAST_LOCAL_SERVER)
-			if len(errstrings) > 0 {
-				requestErr = errors.New(strings.Join(errstrings, " || "))
+			if failures := manager.HandleAll(action, core.BEAST_LOCAL_SERVER); len(failures) != 0 {
+				return fmt.Errorf("challenge actions failed: %s", strings.Join(failures, " || "))
 			}
 		} else if Tag != "" {
-			errstrings := manager.HandleTagRelatedChallenges(action, Tag, core.BEAST_LOCAL_SERVER)
-			if len(errstrings) > 0 {
-				requestErr = errors.New(strings.Join(errstrings, " || "))
+			if failures := manager.HandleTagRelatedChallenges(action, Tag, core.BEAST_LOCAL_SERVER); len(failures) != 0 {
+				return fmt.Errorf("challenge actions failed: %s", strings.Join(failures, " || "))
 			}
 		} else {
 			if len(args) == 1 {
-				return errors.New("provide a challenge name")
+				return fmt.Errorf("challenge name is required")
 			}
-			requestErr = challAction(args[1])
+			if err := challAction(args[1]); err != nil {
+				return fmt.Errorf("perform %s on %s: %w", action, args[1], err)
+			}
 		}
-		for manager.Q.Pending() > 0 {
-			<-completionChannel
+
+		<-completion
+		if failures := manager.Q.Errors(); len(failures) != 0 {
+			return errors.Join(failures...)
 		}
-		if err := errors.Join(requestErr, workerErr); err != nil {
-			return fmt.Errorf("challenge %s: %w", action, err)
-		}
+		log.Info("Challenge action completed")
 		return nil
 	},
+}
+
+func showChallenges(args []string) error {
+	var failures []error
+	switch {
+	case AllChalls:
+		failures = utils.ShowAllChallenges()
+	case Tag != "":
+		failures = utils.ShowTagRelatedChallenges(Tag)
+	case len(args) < 2:
+		return fmt.Errorf("challenge name is required")
+	default:
+		failures = utils.ShowChallengeByName(args[1])
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	messages := make([]string, 0, len(failures))
+	for _, err := range failures {
+		messages = append(messages, err.Error())
+	}
+	return fmt.Errorf("show challenges: %s", strings.Join(messages, "; "))
 }

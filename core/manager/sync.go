@@ -41,13 +41,11 @@ func SyncBeastRemote(defaultauthorpassword string) error {
 
 			log.Debugf("Pulling latest changes from the remote.")
 
-			if gitRemote.Secret != "" {
-				err = utils.ValidateFileExists(gitRemote.Secret)
-				if err != nil {
-					errors := fmt.Errorf("error while validating file location : %s : %v", gitRemote.Secret, err)
-					errStrings = append(errStrings, errors.Error())
-					continue
-				}
+			err = utils.ValidateFileExists(gitRemote.Secret)
+			if err != nil {
+				errors := fmt.Errorf("error while validating file location : %s : %v", gitRemote.Secret, err)
+				errStrings = append(errStrings, errors.Error())
+				continue
 			}
 			err = git.Pull(remote, gitRemote.Secret, gitRemote.Branch, core.GIT_DEFAULT_REMOTE)
 			if err != nil {
@@ -70,7 +68,7 @@ func SyncBeastRemote(defaultauthorpassword string) error {
 	}
 	log.Info("Beast git base synced with remote")
 	UpdateChallenges(defaultauthorpassword)
-	if len(errStrings) > 0 {
+	if len(errStrings) != 0 {
 		return fmt.Errorf("%s", strings.Join(errStrings, "\n"))
 	}
 	return nil
@@ -82,21 +80,19 @@ func ResetBeastRemote(defaultauthorpassword string) error {
 	for _, gitRemote := range config.Cfg.GitRemotes {
 		if gitRemote.Active {
 			remoteDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_REMOTES_DIR, gitRemote.RemoteName)
-			if err := utils.ValidateDirExists(remoteDir); err == nil {
-				if rmErr := utils.RemoveDirRecursively(remoteDir); rmErr != nil {
-					e := fmt.Errorf("error while removing repository directory : %s", rmErr)
-					log.Error(e)
-					errStrings = append(errStrings, e.Error())
-				}
+			err := utils.RemoveDirRecursively(remoteDir)
+			if err != nil {
+				e := fmt.Errorf("error while cloning repository : %s", err)
+				log.Error(e)
+				errStrings = append(errStrings, e.Error())
 			}
 		}
 	}
-	err := SyncBeastRemote(defaultauthorpassword)
-	if err != nil {
+	if err := SyncBeastRemote(defaultauthorpassword); err != nil {
 		log.Errorf("Error while syncing remote after clean : %s", err)
 		errStrings = append(errStrings, err.Error())
 	}
-	if len(errStrings) > 0 {
+	if len(errStrings) != 0 {
 		return fmt.Errorf("%s", strings.Join(errStrings, "\n"))
 	}
 	return nil
@@ -175,12 +171,10 @@ func SyncAndGetChangesFromRemote(defaultauthorpassword string) []string {
 
 			log.Debugf("Pulling latest changes from the remote.")
 
-			if gitRemote.Secret != "" {
-				err = utils.ValidateFileExists(gitRemote.Secret)
-				if err != nil {
-					log.Errorf("Error while validating file location: %s: %s", gitRemote.Secret, err)
-					continue
-				}
+			err = utils.ValidateFileExists(gitRemote.Secret)
+			if err != nil {
+				log.Errorf("Error while validating file location: %s: %s", gitRemote.Secret, err)
+				continue
 			}
 
 			filesChanged, err := git.PullAndGetChanges(remote, gitRemote.Secret, gitRemote.Branch, core.GIT_DEFAULT_REMOTE)
@@ -205,6 +199,8 @@ func SyncAndGetChangesFromRemote(defaultauthorpassword string) []string {
 func RunBeastBootsteps(defaultauthorpassword string) error {
 	log.Info("Syncing beast git challenge dir with remote....")
 
-	_ = SyncBeastRemote(defaultauthorpassword)
+	if err := SyncBeastRemote(defaultauthorpassword); err != nil {
+		return fmt.Errorf("sync Beast remote: %w", err)
+	}
 	return nil
 }

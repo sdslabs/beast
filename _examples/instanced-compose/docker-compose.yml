@@ -1,30 +1,34 @@
 version: '3.8'
 
-# Primary instance service must be named `ssh` (core.SSH_CONTAINER_COMPOSE).
-
 services:
-  ssh:
+  web:
     build:
       context: .
       dockerfile: Dockerfile
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.125
+    pids_limit: 50
     ports:
-      - "${SSH_PORT}:22"
-    volumes:
-      - challenge:/challenge
+      - "${INSTANCE_PORT}:80"
     environment:
       - DB_HOST=db
       - DB_USER=challenge
       - DB_PASS=challengepass
       - DB_NAME=ctf
-    networks:
-      - exposed
-      - internal
     depends_on:
       - db
-    restart: unless-stopped
-
+    
   db:
     image: mysql:5.7
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.125
+    pids_limit: 50
     environment:
       - MYSQL_ROOT_PASSWORD=rootpass
       - MYSQL_DATABASE=ctf
@@ -32,17 +36,3 @@ services:
       - MYSQL_PASSWORD=challengepass
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    networks:
-      - internal
-    restart: unless-stopped
-
-networks:
-  exposed:
-    external: true
-    name: hydra-net
-  internal:
-    driver: bridge
-    internal: true
-
-volumes:
-  challenge:

@@ -1,14 +1,19 @@
 # Beast documentation
 
-Beast manages Jeopardy-style CTF challenges and competitions. It uses Docker for challenge workloads, PostgreSQL for persistent state, and Redis for live instance state, port reservations, and caching. The Go binary includes the CLI and the REST API. You can use a separate frontend for the competition.
+Beast builds and operates CTF challenges across local or remote Docker workers through an authenticated HTTPS API.
 
-- [Setup](Setup.md)
-- [Getting started](GettingStarted.md)
-- [CLI and API usage](Usage.md)
-- [Authentication](APIAuth.md)
-- [Challenge types](ChallTypes.md)
-- [Challenge configuration](ChallConfig.md)
-- [Bundled examples](SampleChallenges.md)
-- [Deployment](Deployment.md)
-- [Architecture](Architecture.md)
-- [CLI reference](cmdref/beast.md)
+Start here:
+
+- [Setup](Setup.md): host, datastore, TLS, worker, and teardown requirements.
+- [Usage](Usage.md): CLI and API operation.
+- [Authentication](APIAuth.md): login, JWT, roles, and CORS.
+- [Challenge configuration](ChallConfig.md): strict `beast.toml` schema and safety rules.
+- [Challenge types](ChallTypes.md): static, service, web, bare/custom, and Compose models.
+- [Architecture](Architecture.md): state, queues, workers, reconciliation, and trust boundaries.
+- [Command reference](cmdref/beast.md): generated from the current binary.
+
+The live server exposes generated Swagger documentation at `/api/docs/index.html` over HTTPS.
+
+## Operator warning
+
+Access to Docker is root-equivalent, and challenge build contexts contain executable organizer code. Run Beast on dedicated infrastructure, protect its configuration/keys, restrict management API reachability, and use verified TLS for every non-loopback dependency.
