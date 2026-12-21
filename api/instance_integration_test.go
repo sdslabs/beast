@@ -3,11 +3,13 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -124,12 +126,29 @@ default_port = 8081
 	if profile.Email != "" || len(players) != 2 || players[0].Email != "" || players[1].Email != "" {
 		t.Fatal("contestant can read other players' emails")
 	}
+	var challengeID uint
 	for _, filter := range []string{"author&value=author", "score&value=100", "tag&value=lab"} {
 		var list []ChallengeMetadata
 		request("GET", "info/challenges?filter="+filter, alice, 200, &list)
 		if len(list) != 1 || list[0].Name != schema || !list[0].Instanced || list[0].InstanceExpiration != 900 {
 			t.Fatalf("filter %s: %+v", filter, list)
 		}
+		challengeID = list[0].ChallId
+	}
+	checkService := func(port uint32) {
+		t.Helper()
+		client := http.Client{Timeout: time.Second}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("no HTTP service on advertised default port %d", port)
 	}
 	var first, extended InstanceResponse
 	defer manager.KillChallengeInstances(schema)
@@ -138,6 +157,7 @@ default_port = 8081
 		t.Fatalf("unexpected lease: %+v", first)
 	}
 	request("POST", path+"/spawn", alice, 409, nil)
+	checkService(first.DefaultPort)
 	request("DELETE", path, bob, 404, nil)
 	for jwt, want := range map[string][]uint32{alice: first.Port, bob: {}} {
 		var detail Challenge
@@ -149,6 +169,18 @@ default_port = 8081
 	request("POST", path+"/extend", alice, 200, &extended)
 	if extended.ExpiresAt.Sub(first.ExpiresAt) != 30*time.Second {
 		t.Fatal("extension cap not enforced")
+	}
+	form := fmt.Sprintf("chall_id=%d&flag=flag%%7Bprivate%%7D", challengeID)
+	req := httptest.NewRequest("POST", "/api/submit/challenge", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Authorization", "Bearer "+alice)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	var result FlagSubmitResp
+	check(json.Unmarshal(w.Body.Bytes(), &result))
+	request("GET", "info/user/alice", alice, 200, &profile)
+	if !result.Success || profile.Score != 100 || len(profile.Challenges) != 1 {
+		t.Fatalf("solve: %s, player: %+v", w.Body.String(), profile)
 	}
 	request("DELETE", path, alice, 200, nil)
 	request("GET", path, alice, 404, nil)
@@ -217,5 +249,6 @@ default_port_var = "WEB_PORT"
 	if len(stack.Port) != 2 || stack.Port[1] != stack.DefaultPort {
 		t.Fatalf("wrong Compose host port order: %+v", stack)
 	}
+	checkService(stack.DefaultPort)
 	request("DELETE", path, bob, 200, nil)
 }
