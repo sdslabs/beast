@@ -1,11 +1,9 @@
 package database
 
 import (
-	"errors"
 	"fmt"
 
-	"github.com/jinzhu/gorm"
-	_ "github.com/jinzhu/gorm/dialects/sqlite"
+	"gorm.io/gorm"
 )
 
 type Notification struct {
@@ -22,17 +20,7 @@ func AddNotification(notification *Notification) error {
 	DBMux.Lock()
 	defer DBMux.Unlock()
 
-	tx := Db.Begin()
-
-	if tx.Error != nil {
-		return fmt.Errorf("Error while adding notification: %v", tx.Error)
-	}
-
-	if err := tx.FirstOrCreate(notification, *notification).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit().Error
+	return Db.FirstOrCreate(notification, *notification).Error
 }
 
 // Remove entry for the notification in the Notification table
@@ -40,18 +28,7 @@ func DeleteNotification(notification *Notification) error {
 	DBMux.Lock()
 	defer DBMux.Unlock()
 
-	tx := Db.Begin()
-
-	if tx.Error != nil {
-		return fmt.Errorf("Error while deleting notification : %s", tx.Error)
-	}
-
-	if err := tx.Unscoped().Delete(notification).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	return tx.Commit().Error
+	return Db.Unscoped().Delete(notification).Error
 }
 
 // Queries all the challenges entries where the column represented by key
@@ -69,15 +46,7 @@ func QueryNotificationEntries(key string, value string) ([]Notification, error) 
 	defer DBMux.RUnlock()
 
 	tx := Db.Where(queryKey, value).Find(&notifications)
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	if tx.Error != nil {
-		return notifications, tx.Error
-	}
-
-	return notifications, nil
+	return notifications, tx.Error
 }
 
 // Using the column value in key and value in value get the first
@@ -103,9 +72,6 @@ func QueryAllNotification() ([]Notification, error) {
 	defer DBMux.RUnlock()
 
 	tx := Db.Find(&notifications)
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
 
 	return notifications, tx.Error
 }
