@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -20,11 +21,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var HEALTH_CHECKER = false
-var (
-	instanceCleanupOnce          sync.Once
-	instanceExpirySubscriberOnce sync.Once
-)
+var instanceDeletionMutex sync.Mutex
 
 // Check for static challenegs' assets to be present on staging server.
 // At the time of writing, Beast deploys assets to localhost only.
@@ -81,6 +78,9 @@ func ChallengesHealthProber(waitTime int) {
 	}
 
 	for _, chall := range challs {
+		if chall.Instanced {
+			continue // No shared container or port to probe.
+		}
 		if chall.Format != core.STATIC_CHALLENGE_TYPE_NAME {
 			allocatedPorts, err := database.GetAllocatedPorts(chall)
 			if err != nil {
@@ -158,66 +158,92 @@ func ServerHealthProber(waitTime int) {
 	}
 }
 
-func BeastHeathCheckProber(waitTime int) {
-	if !HEALTH_CHECKER {
-		log.Info("Starting Health Check prober.")
-		HEALTH_CHECKER = true
-
-		go InstanceCleanupProber()
-
-		for {
-			go ChallengesHealthProber(waitTime)
-			go ServerHealthProber(waitTime)
-			go database.BackupDatabase()
-			go cache.BackupCache()
-			time.Sleep(time.Duration(waitTime) * time.Second)
-		}
-	} else {
-		log.Warn("Health Checker Already Running. Not Starting Again")
+func runHealthCheckCycle(waitTime int) {
+	var group sync.WaitGroup
+	checks := []func(){
+		func() { ChallengesHealthProber(waitTime) },
+		func() { ServerHealthProber(waitTime) },
 	}
+	group.Add(len(checks))
+	for _, check := range checks {
+		go func(check func()) {
+			defer group.Done()
+			check()
+		}(check)
+	}
+	group.Wait()
 }
 
-func InstanceCleanupProber() {
-	started := false
-	instanceCleanupOnce.Do(func() {
-		started = true
-	})
-	if !started {
-		log.Warn("Instance cleanup prober already running. Not starting again")
+func BeastHealthCheckProber(ctx context.Context, waitTime int) {
+	if waitTime <= 0 {
+		log.Error("Health check interval must be positive")
 		return
 	}
-
-	log.Info("Starting Instance Cleanup prober with event-driven expiry and reconciliation interval: ", core.DEFAULT_HEALTH_CHECK_TIME)
-	startInstanceExpirySubscriber()
-
+	if ctx.Err() != nil {
+		return
+	}
+	log.Info("Starting Health Check prober.")
+	ticker := time.NewTicker(time.Duration(waitTime) * time.Second)
+	defer ticker.Stop()
 	for {
-		ProcessInstanceDeletionQueue()
-		CleanupOrphanedInstanceContainers()
-		QueueExpiredInstances()
-		time.Sleep(core.DEFAULT_HEALTH_CHECK_TIME)
+		if ctx.Err() != nil {
+			return
+		}
+		runHealthCheckCycle(waitTime)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
-func startInstanceExpirySubscriber() {
-	instanceExpirySubscriberOnce.Do(func() {
-		if err := cache.EnableKeyspaceExpiryNotifications(); err != nil {
-			log.Warnf("Redis keyspace expiry notifications unavailable, relying on reconciliation: %v", err)
-		}
+func InstanceCleanupProber(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	log.Info("Starting Instance Cleanup prober with event-driven expiry and reconciliation interval: ", core.DEFAULT_HEALTH_CHECK_TIME)
+	subscriberDone := startInstanceExpirySubscriber(ctx)
+	defer func() { <-subscriberDone }()
+	ticker := time.NewTicker(core.DEFAULT_HEALTH_CHECK_TIME)
+	defer ticker.Stop()
 
-		go func() {
-			err := cache.SubscribeExpiredInstanceMarkers(context.Background(), func(instanceID string) {
-				log.Infof("Instance expiry marker fired for %s, queueing cleanup", instanceID)
-				if err := cache.QueueInstanceForDeletion(instanceID); err != nil {
-					log.Warnf("Failed to queue expired instance %s from Redis event: %v", instanceID, err)
-					return
-				}
-				ProcessInstanceDeletionQueue()
-			})
-			if err != nil {
-				log.Warnf("Redis expiry subscriber stopped, reconciliation will continue cleanup: %v", err)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		QueueExpiredInstances()
+		ProcessInstanceDeletionQueue()
+		CleanupOrphanedInstanceContainers()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func startInstanceExpirySubscriber(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	if err := cache.EnableKeyspaceExpiryNotifications(); err != nil {
+		log.Warnf("Redis keyspace expiry notifications unavailable, relying on reconciliation: %v", err)
+	}
+
+	go func() {
+		defer close(done)
+		err := cache.SubscribeExpiredInstanceMarkers(ctx, func(instanceID string) {
+			log.Infof("Instance expiry marker fired for %s, queueing cleanup", instanceID)
+			if err := cache.QueueInstanceForDeletion(instanceID); err != nil {
+				log.Warnf("Failed to queue expired instance %s from Redis event: %v", instanceID, err)
+				return
 			}
-		}()
-	})
+			ProcessInstanceDeletionQueue()
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Warnf("Redis expiry subscriber stopped, reconciliation will continue cleanup: %v", err)
+		}
+	}()
+	return done
 }
 
 func QueueExpiredInstances() {
@@ -243,51 +269,15 @@ func QueueExpiredInstances() {
 func ProcessInstanceDeletionQueue() {
 	log.Debug("Processing instance deletion queue")
 
-	for i := 0; i < 10; i++ {
-		instance, err := cache.PopInstanceForDeletion()
-		if err != nil {
-			log.Warnf("Error popping from deletion queue: %v", err)
-			return
-		}
-
-		if instance == nil {
-			return
-		}
-
-		log.Infof("Processing deletion for instance %s (challenge: %s, container: %s, server: %s)",
-			instance.InstanceID, instance.ChallengeName, instance.ContainerID, instance.ServerDeployed)
-
-		if _, err := cache.GetInstance(instance.InstanceID); err != nil {
-			log.Debugf("Skipping stale deletion queue item for instance %s: %v", instance.InstanceID, err)
-			continue
-		}
-
-		err = killInstanceContainer(instance.ContainerID, instance.DeploymentType, instance.InstanceID, instance.ChallengeName, instance.ServerDeployed)
-		if err != nil {
-			log.Warnf("Failed to kill container for instance %s: %v", instance.InstanceID, err)
-			if restoreErr := cache.RestoreQueuedInstance(instance); restoreErr != nil {
-				log.Warnf("Failed to restore metadata for instance %s after cleanup failure: %v", instance.InstanceID, restoreErr)
-			}
-			continue
-		}
-
-		log.Infof("Successfully killed container for instance %s", instance.InstanceID)
-
-		if err := cache.FreeContainerPortsOnHost(instance.ServerDeployed, instance.PortOwnerID()); err != nil {
-			log.Warnf("Failed to free ports for instance %s: %v", instance.InstanceID, err)
-			if restoreErr := cache.RestoreQueuedInstance(instance); restoreErr != nil {
-				log.Warnf("Failed to restore metadata for instance %s after port cleanup failure: %v", instance.InstanceID, restoreErr)
-			}
-			continue
-		}
-		if err := cache.DeleteInstanceMetadata(instance.InstanceID); err != nil {
-			log.Warnf("Failed to delete metadata for instance %s: %v", instance.InstanceID, err)
-		}
+	ids, err := cache.PendingInstanceDeletions()
+	if err != nil {
+		log.Warnf("Read pending instance deletions: %v", err)
+		return
 	}
-
-	queueLen, _ := cache.GetDeletionQueueLength()
-	if queueLen > 0 {
-		log.Debugf("Deletion queue still has %d items, will process in next cycle", queueLen)
+	for _, id := range ids {
+		if err := KillInstance(id); err != nil {
+			log.Warnf("Retry pending instance %s on next cleanup: %v", id, err)
+		}
 	}
 }
 

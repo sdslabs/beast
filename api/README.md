@@ -1,4 +1,4 @@
-# API interface for beast
+# Beast API documentation
 
 The Swagger specification is generated from handler annotations into
 `api/docs/swagger.json`. It is not committed: `make build` and `make docs`

@@ -6,6 +6,7 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
+	"github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 	"strings"
 )
@@ -43,8 +44,12 @@ func CleanupOrphanedOnServer(serverDeployed string) {
 			continue
 		}
 
-		_, err = cache.GetInstance(instanceID)
+		known, err := cache.IsInstanceKnown(instanceID)
 		if err != nil {
+			log.Warnf("Skipping orphan check for %s: %v", instanceID, err)
+			continue
+		}
+		if !known {
 			containerName := ""
 			if len(container.Names) > 0 {
 				containerName = strings.TrimPrefix(container.Names[0], "/")
@@ -79,16 +84,16 @@ func CleanupOrphanedComposeInstancesOnServer(serverDeployed string) {
 	}
 
 	for _, projectName := range projectNames {
-		// Extract instance ID from project name: beast-instance-{encoded_challenge}-{instanceID}
-		parts := strings.Split(projectName, "-")
-		if len(parts) < 4 {
+		instanceID, ok := utils.ExtractInstanceIDFromComposeProjectName(projectName)
+		if !ok {
 			continue
 		}
-		instanceID := parts[len(parts)-1]
-
-		// Check if instance still exists in cache
-		_, err := cache.GetInstance(instanceID)
+		known, err := cache.IsInstanceKnown(instanceID)
 		if err != nil {
+			log.Warnf("Skipping orphan check for %s: %v", instanceID, err)
+			continue
+		}
+		if !known {
 			log.Infof("Removing orphaned compose instance project: %s (instance %s) on %s", projectName, instanceID, serverDeployed)
 
 			if err := composeDownProjectRemote(projectName, server); err != nil {
@@ -103,7 +108,7 @@ func CleanupOrphanedComposeInstancesOnServer(serverDeployed string) {
 
 // getOrphanedComposeInstanceProjectsRemote returns compose instance projects on a remote server
 func getOrphanedComposeInstanceProjectsRemote(server config.AvailableServer) ([]string, error) {
-	output, err := RunCommandOnServer(server, "docker compose ls --format json")
+	output, err := RunArgsOnServer(server, "docker", "compose", "ls", "--format", "json")
 	if err != nil {
 		return nil, fmt.Errorf("docker compose ls failed on remote: %v", err)
 	}
@@ -145,8 +150,7 @@ func getOrphanedComposeInstanceProjectsRemote(server config.AvailableServer) ([]
 
 // composeDownProjectRemote removes a docker compose project on a remote server
 func composeDownProjectRemote(projectName string, server config.AvailableServer) error {
-	cmd := fmt.Sprintf("docker compose -p %s down --remove-orphans -v", projectName)
-	output, err := RunCommandOnServer(server, cmd)
+	output, err := RunArgsOnServer(server, "docker", "compose", "-p", projectName, "down", "--remove-orphans", "--volumes")
 	if err != nil {
 		return fmt.Errorf("docker compose down failed on remote: %v, output: %s", err, output)
 	}

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/google/uuid"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
@@ -22,6 +21,12 @@ import (
 func SpawnInstance(challengeName, userID, username string) (*cache.Instance, error) {
 	log.Infof("Spawning instance of challenge %s for user %s", challengeName, userID)
 
+	reservation, err := cache.ReserveSpawn(userID)
+	if err != nil {
+		return nil, err
+	}
+	defer reservation.Release()
+
 	existingInstance, err := cache.GetUserInstance(userID, challengeName)
 	if err == nil && existingInstance != nil {
 		return existingInstance, fmt.Errorf("user already has an active instance of this challenge")
@@ -29,7 +34,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 
 	instanceCount, err := cache.CountUserInstances(userID)
 	if err != nil {
-		log.Warnf("Failed to count user instances: %v", err)
+		return nil, fmt.Errorf("count user instances: %w", err)
 	} else if instanceCount >= cfg.Cfg.InstanceConfig.MaxInstancesPerUser {
 		return nil, fmt.Errorf("maximum instances limit reached (%d)", cfg.Cfg.InstanceConfig.MaxInstancesPerUser)
 	}
@@ -42,13 +47,14 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 	challengeStagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
 	configFile := filepath.Join(challengeStagingDir, core.CHALLENGE_CONFIG_FILE_NAME)
 
-	var config cfg.BeastChallengeConfig
-	_, err = toml.DecodeFile(configFile, &config)
+	config, err := cfg.LoadChallengeConfig(configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load challenge config: %w", err)
 	}
 
-	config.Resources.ValidateRequiredFields()
+	if err := config.Resources.ValidateRequiredFields(); err != nil {
+		return nil, fmt.Errorf("invalid challenge resource limits: %w", err)
+	}
 
 	if !config.Challenge.Metadata.IsInstanced() {
 		return nil, fmt.Errorf("challenge %s is not configured for instancing", challengeName)
@@ -58,21 +64,32 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		return nil, fmt.Errorf("challenge %s has not been committed (no image available)", challengeName)
 	}
 
-	serverDeployed := selectServerForInstance()
+	serverDeployed := challenge.ServerDeployed
+	if challenge.Status != core.DEPLOY_STATUS["deployed"] {
+		return nil, fmt.Errorf("challenge %s is not deployed", challengeName)
+	}
+	if server, ok := cfg.Cfg.AvailableServers[serverDeployed]; !ok || !server.Active {
+		return nil, fmt.Errorf("deployment worker %q is unavailable", serverDeployed)
+	}
 
 	instanceID := uuid.New().String()[:12]
+	clearMarker, err := cache.MarkInstanceSpawning(instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("mark instance spawning: %w", err)
+	}
+	defer clearMarker()
 
 	expirationSeconds := config.Challenge.Metadata.GetInstanceExpiration()
 	ttl := time.Duration(expirationSeconds) * time.Second
-	expiresAt := time.Now().Add(ttl)
 
 	var port uint32
+	var hostPorts []uint32
 	var containerID string
 	var portOwner string
 	var deploymentType string
 
 	if config.Challenge.Env.DockerCompose != "" {
-		err = config.Challenge.Env.ExtractPortsCompose(challengeStagingDir)
+		err = config.Challenge.Env.LoadStagedComposePorts(challengeStagingDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract port variables from compose file: %s", err.Error())
 		}
@@ -83,6 +100,9 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		}
 
 		port = ports[config.Challenge.Env.DefaultPortVar]
+		for _, name := range config.Challenge.Env.PortVariables {
+			hostPorts = append(hostPorts, ports[name])
+		}
 
 		containerID, err = deployInstanceFromCompose(instanceID, challengeName, &config, challengeStagingDir, serverDeployed, ports)
 		portOwner = utils.ComposeDockerProjectNameInstanced(challengeName, instanceID)
@@ -111,6 +131,7 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 			return nil, fmt.Errorf("failed to allocate instance ports: %s", err.Error())
 		}
 
+		hostPorts = ports
 		var found bool
 		found, port = utils.Uint32InIndexList(config.Challenge.Env.DefaultPort, config.Challenge.Env.Ports, ports)
 		if !found {
@@ -136,21 +157,23 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		}
 	}
 
+	now := time.Now()
 	instance := &cache.Instance{
 		InstanceID:     instanceID,
 		ChallengeName:  challengeName,
 		ContainerID:    containerID,
 		PortOwner:      portOwner,
-		Port:           port,
+		Port:           hostPorts,
+		DefaultPort:    port,
 		UserID:         userID,
 		Username:       username,
-		CreatedAt:      time.Now(),
-		ExpiresAt:      expiresAt,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(ttl),
 		DeploymentType: deploymentType,
 		ServerDeployed: serverDeployed,
 	}
 
-	err = cache.SaveInstance(instance, ttl)
+	err = reservation.Publish(instance, ttl)
 	if err != nil {
 		if err := killInstanceContainer(containerID, deploymentType, instanceID, challengeName, serverDeployed); err != nil {
 			return nil, fmt.Errorf("failed to kill instance container: %w", err)
@@ -169,6 +192,8 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 }
 
 func KillInstance(instanceID string) error {
+	instanceDeletionMutex.Lock()
+	defer instanceDeletionMutex.Unlock()
 	log.Infof("Killing instance %s", instanceID)
 
 	instance, err := cache.GetInstance(instanceID)
@@ -178,7 +203,7 @@ func KillInstance(instanceID string) error {
 
 	err = killInstanceContainer(instance.ContainerID, instance.DeploymentType, instanceID, instance.ChallengeName, instance.ServerDeployed)
 	if err != nil {
-		log.Warnf("Error killing container for instance %s: %v", instanceID, err)
+		return fmt.Errorf("kill instance %s: %w", instanceID, err)
 	}
 
 	err = cache.FreeContainerPortsOnHost(instance.ServerDeployed, instance.PortOwnerID())
@@ -318,22 +343,9 @@ func allocateInstancePortsCompose(host string, env cfg.ChallengeEnv) (map[string
 	return ports, nil
 }
 
-func selectServerForInstance() string {
-	availableServer, err := remoteManager.ServerQueue.GetNextAvailableInstance()
-	if err == nil && availableServer.Name != "" {
-		return availableServer.Name
-	}
-	return core.LOCALHOST
-}
-
 func deployInstanceContainer(instanceID, challengeName string, imageID string, config *cfg.BeastChallengeConfig, serverDeployed string, ports []uint32) (string, error) {
 	// Instanced non compose challenges are managed by the container ID
 	containerName := utils.ComposeDockerProjectNameInstanced(challengeName, instanceID)
-
-	containerPort := config.Challenge.Env.DefaultPort
-	if containerPort == 0 {
-		containerPort = 8080
-	}
 
 	portMapping := make([]cr.PortMapping, len(ports))
 	for i, port := range ports {
@@ -396,7 +408,7 @@ func deployInstanceFromCompose(instanceID, challengeName string, config *cfg.Bea
 		return primaryContainer, nil
 	} else {
 		server := cfg.Cfg.AvailableServers[serverDeployed]
-		containerId, err := remoteManager.DeployContainerFromComposeRemote(challengeName, projectName, stagingDir, config.Challenge.Env.DockerCompose, server, ports)
+		containerId, err := remoteManager.DeployContainerFromComposeRemote(challengeName, projectName, config.Challenge.Env.DockerCompose, server, ports)
 		if err != nil {
 			return "", fmt.Errorf("failed to deploy compose on remote: %w", err)
 		}

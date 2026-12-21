@@ -34,14 +34,14 @@ func setupRedisIntegrationTest(t *testing.T) func() {
 	previousMutex := CacheMutex
 	previousConfig := cacheConfig
 
-	CacheMutex = &sync.Mutex{}
+	CacheMutex = &sync.RWMutex{}
 	Cache = redis.NewClient(&redis.Options{
 		Addr:     addr,
 		Username: os.Getenv("BEAST_TEST_REDIS_USER"),
 		Password: os.Getenv("BEAST_TEST_REDIS_PASSWORD"),
 		DB:       db,
 	})
-	cacheConfig.RedisConfig.DB = db
+	cacheConfig.DB = uint32(db)
 
 	ctx := context.Background()
 	if err := Cache.Ping(ctx).Err(); err != nil {
@@ -181,7 +181,8 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		ChallengeName:  "durable-instance",
 		ContainerID:    "container-" + instanceID,
 		PortOwner:      "owner-" + instanceID,
-		Port:           31337,
+		Port:           []uint32{31337, 31338},
+		DefaultPort:    31338,
 		UserID:         "user-1",
 		Username:       "user-1",
 		CreatedAt:      time.Now(),
@@ -190,13 +191,15 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		ServerDeployed: "localhost",
 	}
 
-	if err := SaveInstance(instance, 50*time.Millisecond); err != nil {
+	if err := publishTestInstance(instance, 50*time.Millisecond); err != nil {
 		t.Fatalf("save instance: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
 
-	if _, err := GetInstance(instanceID); err != nil {
+	if got, err := GetInstance(instanceID); err != nil {
 		t.Fatalf("durable instance metadata expired with marker: %v", err)
+	} else if len(got.Port) != 2 || got.Port[0] != 31337 || got.Port[1] != got.DefaultPort || got.DefaultPort != 31338 {
+		t.Fatalf("lost host port mapping: %+v", got)
 	}
 
 	expired, err := GetExpiredInstances()
@@ -214,19 +217,66 @@ func TestInstanceMetadataOutlivesExpiryMarkerAndQueue(t *testing.T) {
 		t.Fatalf("queueing deletion should keep durable metadata readable: %v", err)
 	}
 
-	queued, err := PopInstanceForDeletion()
-	if err != nil {
-		t.Fatalf("pop queued instance: %v", err)
-	}
-	if queued == nil || queued.InstanceID != instanceID {
-		t.Fatalf("expected queued instance %s, got %#v", instanceID, queued)
+	for i := 0; i < 2; i++ {
+		queued, err := PendingInstanceDeletions()
+		if err != nil || len(queued) != 1 || queued[0] != instanceID {
+			t.Fatalf("expected pending instance %s until acknowledged, got %#v: %v", instanceID, queued, err)
+		}
 	}
 
-	if err := DeleteInstanceMetadata(instanceID); err != nil {
+	if err := DeleteInstance(instanceID); err != nil {
 		t.Fatalf("delete instance metadata: %v", err)
+	}
+	if n, err := pendingCount(); err != nil || n != 0 {
+		t.Fatalf("acknowledgement left pending work: %d, %v", n, err)
 	}
 	if _, err := GetInstance(instanceID); err == nil {
 		t.Fatalf("expected instance metadata to be deleted after successful cleanup")
+	}
+}
+
+func TestExpiryCannotDeleteReplacementOrReviveOldLease(t *testing.T) {
+	defer setupRedisIntegrationTest(t)()
+	if os.Getenv("BEAST_TEST_REDIS_FLUSH") != "1" {
+		t.Skip("requires isolated deletion queue")
+	}
+	old := Instance{InstanceID: "old", UserID: "u", ChallengeName: "c", ExpiresAt: time.Now().Add(time.Minute)}
+	if err := publishTestInstance(&old, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExtendInstance(old.InstanceID, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueInstanceForDeletion(old.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := pendingCount(); err != nil || n != 0 {
+		t.Fatalf("queued extended lease: %d, %v", n, err)
+	}
+	if err := Cache.Del(context.Background(), utils.InstanceExpiryToKey(old.InstanceID), utils.UserChallengeToKey("u", "c")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.InstanceID = "new"
+	if err := publishTestInstance(&next, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := QueueInstanceForDeletion(old.InstanceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := pendingCount(); err != nil || n != 1 {
+		t.Fatalf("duplicate expiry events: %d, %v", n, err)
+	}
+	if err := ExtendInstance(old.InstanceID, time.Minute); err == nil {
+		t.Fatal("revived expired lease")
+	}
+	if err := DeleteInstance(old.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := GetUserInstance("u", "c"); err != nil || got.InstanceID != "new" {
+		t.Fatalf("replacement mapping lost: %v, %v", got, err)
 	}
 }
 
@@ -267,4 +317,23 @@ func TestRedisExpiryMarkerSubscription(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for Redis expiry marker event")
 	}
+}
+
+func publishTestInstance(instance *Instance, ttl time.Duration) error {
+	reservation, err := ReserveSpawn(instance.UserID)
+	if err != nil {
+		return err
+	}
+	defer reservation.Release()
+	clear, err := MarkInstanceSpawning(instance.InstanceID)
+	if err != nil {
+		return err
+	}
+	defer clear()
+	return reservation.Publish(instance, ttl)
+}
+
+func pendingCount() (int, error) {
+	ids, err := PendingInstanceDeletions()
+	return len(ids), err
 }

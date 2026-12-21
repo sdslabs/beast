@@ -1,9 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
 )
@@ -12,17 +12,16 @@ import (
 var cmdRef = &cobra.Command{
 	Use:   "cmdref [-r]",
 	Short: "Generate beast command reference",
-	Run: func(cmd *cobra.Command, args []string) {
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		directory := RefDirectory
 		if directory == "" {
 			directory = DEFAULT_CMDREF_DIRECTORY
 		}
-
-		if err := os.MkdirAll(directory, 0755); err != nil {
-			log.Fatalf("create command reference directory: %v", err)
+		if err := os.MkdirAll(directory, 0750); err != nil {
+			return fmt.Errorf("create command reference directory: %w", err)
 		}
-		if err := doc.GenMarkdownTree(rootCmd, directory); err != nil {
-			log.Fatal(err)
-		}
+		rootCmd.DisableAutoGenTag = true
+		return doc.GenMarkdownTree(rootCmd, directory)
 	},
 }

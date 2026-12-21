@@ -2,23 +2,23 @@ package api
 
 import (
 	"fmt"
-	"github.com/sdslabs/beastv4/core"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
-	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
-	coreUtils "github.com/sdslabs/beastv4/core/utils"
 )
 
 type InstanceResponse struct {
 	InstanceID    string    `json:"instance_id"`
 	ChallengeName string    `json:"challenge_name"`
 	HostedAddress string    `json:"hosted_address"`
-	Port          uint32    `json:"port"`
+	Port          []uint32  `json:"port"`
+	DefaultPort   uint32    `json:"default_port"`
 	CreatedAt     time.Time `json:"created_at"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	TTLSeconds    int64     `json:"ttl_seconds"`
@@ -43,6 +43,7 @@ func instanceToResponse(instance *cache.Instance) InstanceResponse {
 		ChallengeName: instance.ChallengeName,
 		HostedAddress: instance.ServerDeployed,
 		Port:          instance.Port,
+		DefaultPort:   instance.DefaultPort,
 		CreatedAt:     instance.CreatedAt,
 		ExpiresAt:     instance.ExpiresAt,
 		TTLSeconds:    int64(ttl),
@@ -59,6 +60,14 @@ func instanceToAdminResponse(instance *cache.Instance) AdminInstanceResponse {
 	}
 }
 
+// @Summary Spawn a per-user challenge instance
+// @Tags instances
+// @Produce json
+// @Param challenge_name path string true "Challenge name"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.InstanceResponse
+// @Failure 400 {object} api.HTTPErrorResp
+// @Router /api/instances/{challenge_name}/spawn [post]
 func spawnInstanceHandler(ctx *gin.Context) {
 	challengeName := ctx.Param("challenge_name")
 	if challengeName == "" {
@@ -68,25 +77,10 @@ func spawnInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
-	instance, err := manager.SpawnInstance(challengeName, userID, username)
+	instance, err := manager.SpawnInstance(challengeName, userID, user.Username)
 	if err != nil {
 		if instance != nil {
 			ctx.JSON(http.StatusConflict, HTTPErrorResp{
@@ -103,6 +97,14 @@ func spawnInstanceHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, instanceToResponse(instance))
 }
 
+// @Summary Get the current user's challenge instance
+// @Tags instances
+// @Produce json
+// @Param challenge_name path string true "Challenge name"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.InstanceResponse
+// @Failure 404 {object} api.HTTPErrorResp
+// @Router /api/instances/{challenge_name} [get]
 func getUserInstanceHandler(ctx *gin.Context) {
 	challengeName := ctx.Param("challenge_name")
 	if challengeName == "" {
@@ -112,22 +114,7 @@ func getUserInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instance, err := manager.GetUserInstance(userID, challengeName)
@@ -141,23 +128,14 @@ func getUserInstanceHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, instanceToResponse(instance))
 }
 
+// @Summary List the current user's instances
+// @Tags instances
+// @Produce json
+// @Security ApiKeyAuth
+// @Success 200 {array} api.InstanceResponse
+// @Router /api/instances [get]
 func getUserInstancesHandler(ctx *gin.Context) {
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instances, err := manager.GetUserInstances(userID)
@@ -168,18 +146,23 @@ func getUserInstancesHandler(ctx *gin.Context) {
 		return
 	}
 
-	var response []InstanceResponse
+	response := make([]InstanceResponse, 0, len(instances))
 	for _, instance := range instances {
 		response = append(response, instanceToResponse(instance))
-	}
-
-	if response == nil {
-		response = []InstanceResponse{}
 	}
 
 	ctx.JSON(http.StatusOK, response)
 }
 
+// @Summary Extend the current user's challenge instance
+// @Tags instances
+// @Produce json
+// @Param challenge_name path string true "Challenge name"
+// @Param seconds formData int false "Requested extension in seconds"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.InstanceResponse
+// @Failure 400 {object} api.HTTPErrorResp
+// @Router /api/instances/{challenge_name}/extend [post]
 func extendInstanceHandler(ctx *gin.Context) {
 	challengeName := ctx.Param("challenge_name")
 	if challengeName == "" {
@@ -189,22 +172,7 @@ func extendInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
 	instance, err := manager.GetUserInstance(userID, challengeName)
@@ -217,16 +185,12 @@ func extendInstanceHandler(ctx *gin.Context) {
 
 	additionalSeconds := core.DEFAULT_MINIMUM_EXTEND_TIME
 	if seconds := ctx.PostForm("seconds"); seconds != "" {
-		var parsedSeconds int64
-		_, err := fmt.Sscanf(seconds, "%d", &parsedSeconds)
-		if err == nil && parsedSeconds > 0 {
-			additionalSeconds = parsedSeconds
+		parsedSeconds, err := strconv.ParseInt(seconds, 10, 64)
+		if err != nil || parsedSeconds <= 0 {
+			ctx.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "seconds must be a positive integer"})
+			return
 		}
-	}
-
-	maxExtension := config.Cfg.InstanceConfig.MaxExtension
-	if additionalSeconds > maxExtension {
-		additionalSeconds = maxExtension
+		additionalSeconds = parsedSeconds
 	}
 
 	err = manager.ExtendInstance(instance.InstanceID, additionalSeconds)
@@ -248,6 +212,13 @@ func extendInstanceHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, instanceToResponse(instance))
 }
 
+// @Summary Delete the current user's challenge instance
+// @Tags instances
+// @Produce json
+// @Param challenge_name path string true "Challenge name"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HTTPPlainResp
+// @Router /api/instances/{challenge_name} [delete]
 func killUserInstanceHandler(ctx *gin.Context) {
 	challengeName := ctx.Param("challenge_name")
 	if challengeName == "" {
@@ -257,25 +228,10 @@ func killUserInstanceHandler(ctx *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(ctx.GetHeader("Authorization"))
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "Unauthorized",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		ctx.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "User not found",
-		})
-		return
-	}
-
+	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
-	err = manager.KillUserInstance(userID, challengeName)
+	err := manager.KillUserInstance(userID, challengeName)
 	if err != nil {
 		ctx.JSON(http.StatusNotFound, HTTPErrorResp{
 			Error: err.Error(),
@@ -288,6 +244,12 @@ func killUserInstanceHandler(ctx *gin.Context) {
 	})
 }
 
+// @Summary List all active instances
+// @Tags admin
+// @Produce json
+// @Security ApiKeyAuth
+// @Success 200 {array} api.AdminInstanceResponse
+// @Router /api/admin/instances [get]
 func adminGetAllInstancesHandler(ctx *gin.Context) {
 	instances, err := manager.GetAllInstances()
 	if err != nil {
@@ -297,18 +259,21 @@ func adminGetAllInstancesHandler(ctx *gin.Context) {
 		return
 	}
 
-	var response []AdminInstanceResponse
+	response := make([]AdminInstanceResponse, 0, len(instances))
 	for _, instance := range instances {
 		response = append(response, instanceToAdminResponse(instance))
-	}
-
-	if response == nil {
-		response = []AdminInstanceResponse{}
 	}
 
 	ctx.JSON(http.StatusOK, response)
 }
 
+// @Summary Get an instance by ID
+// @Tags admin
+// @Produce json
+// @Param instance_id path string true "Instance ID"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.AdminInstanceResponse
+// @Router /api/admin/instances/{instance_id} [get]
 func adminGetInstanceHandler(ctx *gin.Context) {
 	instanceID := ctx.Param("instance_id")
 	if instanceID == "" {
@@ -329,6 +294,13 @@ func adminGetInstanceHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, instanceToAdminResponse(instance))
 }
 
+// @Summary Delete an instance by ID
+// @Tags admin
+// @Produce json
+// @Param instance_id path string true "Instance ID"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HTTPPlainResp
+// @Router /api/admin/instances/{instance_id} [delete]
 func adminKillInstanceHandler(ctx *gin.Context) {
 	instanceID := ctx.Param("instance_id")
 	if instanceID == "" {
@@ -351,6 +323,13 @@ func adminKillInstanceHandler(ctx *gin.Context) {
 	})
 }
 
+// @Summary Delete all instances owned by a user
+// @Tags admin
+// @Produce json
+// @Param user_id path string true "User ID"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HTTPPlainResp
+// @Router /api/admin/instances/user/{user_id} [delete]
 func adminKillUserInstancesHandler(ctx *gin.Context) {
 	userID := ctx.Param("user_id")
 	if userID == "" {
@@ -381,6 +360,13 @@ func adminKillUserInstancesHandler(ctx *gin.Context) {
 	})
 }
 
+// @Summary Delete all instances for a challenge
+// @Tags admin
+// @Produce json
+// @Param challenge_name path string true "Challenge name"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HTTPPlainResp
+// @Router /api/admin/instances/challenge/{challenge_name} [delete]
 func adminKillChallengeInstancesHandler(ctx *gin.Context) {
 	challengeName := ctx.Param("challenge_name")
 	if challengeName == "" {
