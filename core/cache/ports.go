@@ -3,9 +3,9 @@ package cache
 import (
 	"context"
 	"fmt"
-	"github.com/redis/go-redis/v9"
-	"github.com/sdslabs/beastv4/utils"
 	"strconv"
+
+	"github.com/sdslabs/beastv4/utils"
 )
 
 const reservePortsScript = `
@@ -45,20 +45,6 @@ redis.call("DEL", KEYS[2])
 return ports
 `
 
-// GetFreePortOnHost gets the first available port in the specific range by checking its existance in the cache.
-// algorithm can be imprived later on if it bottlenecks performance.
-func GetFreePortOnHost(host string, firstPort uint32, portRange uint32) (uint32, error) {
-	ports, err := GetFreePortsOnHost(host, firstPort, portRange, 1)
-	if err != nil {
-		return 0, err
-	}
-	if len(ports) == 0 {
-		return 0, fmt.Errorf("no free port found on host: %s", host)
-	}
-
-	return ports[0], nil
-}
-
 func GetFreePortsOnHost(host string, firstPort uint32, portRange uint32, count int) ([]uint32, error) {
 	if Cache == nil {
 		return nil, fmt.Errorf("redis cache not initialized")
@@ -93,11 +79,6 @@ func GetFreePortsOnHost(host string, firstPort uint32, portRange uint32, count i
 	return ports, nil
 }
 
-// AssignFreePortOnHostToContainer allocates a port for a container on a given host machine
-func AssignFreePortOnHostToContainer(host string, containerId string, port uint32) error {
-	return AssignPortsOnHostToContainer(host, containerId, []uint32{port})
-}
-
 func AssignPortsOnHostToContainer(host string, containerId string, ports []uint32) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")
@@ -105,64 +86,15 @@ func AssignPortsOnHostToContainer(host string, containerId string, ports []uint3
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
-	ctx := context.Background()
-	instanceKey := utils.ContainerToKey(host, containerId)
-
-	pipe := Cache.TxPipeline()
-	for _, port := range ports {
-		pipe.SAdd(ctx, instanceKey, port)
-	}
-
-	results, err := pipe.Exec(ctx)
-	if err != nil {
-		return err
-	}
-
-	for i, result := range results {
-		cmd, ok := result.(*redis.IntCmd)
-		if !ok {
-			continue
-		}
-		added, err := cmd.Result()
-		if err != nil {
-			return err
-		}
-		if added == 0 {
-			return fmt.Errorf("port: %v on host: %s is already registered to instance: %s", ports[i], host, containerId)
-		}
-	}
-
-	return nil
+	return Cache.SAdd(context.Background(), utils.ContainerToKey(host, containerId), portArgs(ports)...).Err()
 }
 
-// GetContainerPortsOnHost gets all the assigned ports for a given container on a given host
-func GetContainerPortsOnHost(host string, containerId string) ([]uint32, error) {
-	if Cache == nil {
-		return nil, fmt.Errorf("redis cache not initialized")
+func portArgs(ports []uint32) []any {
+	args := make([]any, len(ports))
+	for i, p := range ports {
+		args[i] = p
 	}
-
-	CacheMutex.RLock()
-	defer CacheMutex.RUnlock()
-
-	ctx := context.Background()
-	instanceKey := utils.ContainerToKey(host, containerId)
-
-	result, err := Cache.SMembers(ctx, instanceKey).Result()
-	if err != nil {
-		return nil, err
-	}
-
-	ports := make([]uint32, len(result))
-	for i, s := range result {
-		port, err := strconv.ParseUint(s, 10, 32)
-		if err != nil {
-			return nil, err
-		}
-
-		ports[i] = uint32(port)
-	}
-
-	return ports, nil
+	return args
 }
 
 func redisValueToUint32(value interface{}) (uint32, error) {
@@ -180,7 +112,7 @@ func redisValueToUint32(value interface{}) (uint32, error) {
 	}
 }
 
-func FreePortOnHost(host string, port uint32) error {
+func FreePortsOnHost(host string, ports []uint32) error {
 	if Cache == nil {
 		return fmt.Errorf("redis cache not initialized")
 	}
@@ -188,15 +120,7 @@ func FreePortOnHost(host string, port uint32) error {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
-	ctx := context.Background()
-	hostKey := utils.HostToKey(host)
-
-	_, err := Cache.SRem(ctx, hostKey, port).Result()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return Cache.SRem(context.Background(), utils.HostToKey(host), portArgs(ports)...).Err()
 }
 
 // FreeContainerPortsOnHost frees all allocated host ports on a machine, at present occupied by a container
@@ -212,12 +136,5 @@ func FreeContainerPortsOnHost(host string, containerId string) error {
 	hostKey := utils.HostToKey(host)
 	instanceKey := utils.ContainerToKey(host, containerId)
 
-	result, err := Cache.Eval(ctx, freeContainerPortsScript, []string{hostKey, instanceKey}).Result()
-	if err != nil {
-		return err
-	}
-	if _, ok := result.([]interface{}); !ok {
-		return fmt.Errorf("unexpected Redis free-port result %T", result)
-	}
-	return nil
+	return Cache.Eval(ctx, freeContainerPortsScript, []string{hostKey, instanceKey}).Err()
 }

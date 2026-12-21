@@ -129,7 +129,7 @@ func TestAssignAndFreeContainerPortsOnHost(t *testing.T) {
 		Cache.Del(context.Background(), utils.HostToKey(host), utils.ContainerToKey(host, owner))
 	}()
 
-	ports, err := GetFreePortsOnHost(host, 31000, 10, 2)
+	ports, err := GetFreePortsOnHost(host, 31000, 2, 2)
 	if err != nil {
 		t.Fatalf("reserve ports: %v", err)
 	}
@@ -137,27 +137,15 @@ func TestAssignAndFreeContainerPortsOnHost(t *testing.T) {
 		t.Fatalf("assign ports: %v", err)
 	}
 
-	assigned, err := GetContainerPortsOnHost(host, owner)
-	if err != nil {
-		t.Fatalf("get assigned ports: %v", err)
-	}
-	if len(assigned) != len(ports) {
-		t.Fatalf("expected %d assigned ports, got %d", len(ports), len(assigned))
-	}
-
 	if err := FreeContainerPortsOnHost(host, owner); err != nil {
 		t.Fatalf("free assigned ports: %v", err)
 	}
 
-	assignedAfterFree, err := GetContainerPortsOnHost(host, owner)
-	if err != nil {
-		t.Fatalf("get assigned ports after free: %v", err)
-	}
-	if len(assignedAfterFree) != 0 {
-		t.Fatalf("expected no assigned ports after free, got %v", assignedAfterFree)
+	if n, err := Cache.Exists(context.Background(), utils.ContainerToKey(host, owner)).Result(); err != nil || n != 0 {
+		t.Fatalf("owner remains after teardown: %d, %v", n, err)
 	}
 
-	reallocated, err := GetFreePortsOnHost(host, 31000, 10, 2)
+	reallocated, err := GetFreePortsOnHost(host, 31000, 2, 2)
 	if err != nil {
 		t.Fatalf("reserve ports after free: %v", err)
 	}

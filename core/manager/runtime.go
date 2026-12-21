@@ -10,7 +10,6 @@ import (
 	"github.com/sdslabs/beastv4/core/cache"
 	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
-	coreUtils "github.com/sdslabs/beastv4/core/utils"
 	"github.com/sdslabs/beastv4/pkg/cr"
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
 	"github.com/sdslabs/beastv4/utils"
@@ -88,15 +87,13 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		r.owner = r.id
 	}
 	if err != nil {
-		coreUtils.FreePortsOnHost(host, ports)
-		return nil, fmt.Errorf("start %s: %w", name, err)
+		return nil, errors.Join(fmt.Errorf("start %s: %w", name, err), cache.FreePortsOnHost(host, ports))
 	}
 	if err := cache.AssignPortsOnHostToContainer(host, r.owner, ports); err != nil {
 		if stopErr := r.stop(); stopErr != nil {
 			return nil, errors.Join(err, stopErr)
 		}
-		coreUtils.FreePortsOnHost(host, ports)
-		return nil, fmt.Errorf("register ports: %w", err)
+		return nil, errors.Join(fmt.Errorf("register ports: %w", err), cache.FreePortsOnHost(host, ports))
 	}
 	return r, nil
 }
