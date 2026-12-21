@@ -45,58 +45,24 @@ func TestTagQueriesReturnChallengeRelations(t *testing.T) {
 	}
 }
 
-func TestPortsAreUniquePerServerAndDeleteByID(t *testing.T) {
-	cleanup := setupSubmissionTestDB(t)
-	defer cleanup()
-
+func TestDeploymentPortConflictRollsBackRuntimeAndPorts(t *testing.T) {
+	defer setupSubmissionTestDB(t)()
 	first := createSubmissionTestChallenge(t, "first-port", -1, false)
-	first.ServerDeployed = "worker-a"
-	if err := Db.Model(&first).Update("server_deployed", first.ServerDeployed).Error; err != nil {
-		t.Fatal(err)
-	}
 	second := createSubmissionTestChallenge(t, "second-port", -1, false)
-	second.ServerDeployed = "worker-b"
-	if err := Db.Model(&second).Update("server_deployed", second.ServerDeployed).Error; err != nil {
+	first.ServerDeployed, second.ServerDeployed = "worker-a", "worker-b"
+	if err := RecordDeployment(&first, "first", "docker", []uint32{8080}); err != nil {
 		t.Fatal(err)
 	}
-
-	firstPort, err := PortEntryGetOrCreate(&Port{ChallengeID: first.ID, PortNo: 8080})
-	if err != nil {
+	if err := RecordDeployment(&second, "second", "docker", []uint32{8080}); err != nil {
 		t.Fatal(err)
 	}
-	secondPort, err := PortEntryGetOrCreate(&Port{ChallengeID: second.ID, PortNo: 8080})
-	if err != nil {
-		t.Fatal(err)
+	second.ServerDeployed = "worker-a"
+	if err := RecordDeployment(&second, "replacement", "docker", []uint32{8081, 8080}); err == nil {
+		t.Fatal("accepted port owned by another challenge on the same worker")
 	}
-	if firstPort.Server == secondPort.Server {
-		t.Fatalf("expected distinct port servers, got %q", firstPort.Server)
-	}
-
-	third := createSubmissionTestChallenge(t, "third-port", -1, false)
-	third.ServerDeployed = first.ServerDeployed
-	if err := Db.Model(&third).Update("server_deployed", third.ServerDeployed).Error; err != nil {
-		t.Fatal(err)
-	}
-	existing, err := PortEntryGetOrCreate(&Port{ChallengeID: third.ID, PortNo: 8080})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if existing.ChallengeID != first.ID {
-		t.Fatalf("same-server port should remain owned by challenge %d, got %d", first.ID, existing.ChallengeID)
-	}
-
-	if err := DeleteRelatedPorts(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := DeleteRelatedPorts([]Port{firstPort}); err != nil {
-		t.Fatal(err)
-	}
-	var count int64
-	if err := Db.Model(&Port{}).Count(&count).Error; err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("expected only one port after targeted deletion, got %d", count)
+	got, err := QueryFirstChallengeEntry("name", second.Name)
+	if err != nil || got.ContainerId != "second" || len(got.Ports) != 1 || got.Ports[0].Server != "worker-b" || got.Ports[0].PortNo != 8080 {
+		t.Fatalf("deployment was partially replaced: %+v, %v", got, err)
 	}
 }
 

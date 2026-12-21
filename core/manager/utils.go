@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
 
@@ -275,75 +274,9 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 		}
 	}
 
-	allocatedPorts, err := database.GetAllocatedPorts(*challEntry)
-	if err != nil {
-		return fmt.Errorf("error while getting allocated ports for : %s : %s", challEntry.Name, err)
-	}
-
-	isAllocated := func(port uint32) bool {
-		for i, p := range allocatedPorts {
-			if port == p.PortNo {
-				allocatedPorts[len(allocatedPorts)-1], allocatedPorts[i] = allocatedPorts[i], allocatedPorts[len(allocatedPorts)-1]
-				allocatedPorts = allocatedPorts[:len(allocatedPorts)-1]
-				return true
-			}
-		}
-
-		return false
-	}
-
-	if challEntry.ContainerId != "" {
-		portOwner := challEntry.ContainerId
-		if challEntry.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			portOwner = utils.ProjectNameNotInstanced(challEntry.Name)
-		}
-
-		hostPorts, err := cache.GetContainerPortsOnHost(challEntry.ServerDeployed, portOwner)
-		if err != nil {
-			return fmt.Errorf("error while parsing host port for challenge %s : %s", challEntry.Name, err)
-		}
-		// Once the challenge entry has been created, add entries to the ports
-		// table in the database with the ports to expose
-		// for the challenge.
-		// TODO: Do all this under a database transaction so that if any port
-		// request is not available
-		for _, port := range hostPorts {
-			if isAllocated(port) {
-				// The port has already been allocated to the challenge
-				// Do nothing for this.
-				continue
-			}
-
-			portEntry := database.Port{
-				ChallengeID: challEntry.ID,
-				Server:      challEntry.ServerDeployed,
-				PortNo:      port,
-			}
-
-			gotPort, err := database.PortEntryGetOrCreate(&portEntry)
-			if err != nil {
-				return err
-			}
-
-			// var gotChall database.Challenge
-			// database.Db.Model(&gotPort).Related(&gotChall)
-
-			if gotPort.ChallengeID != challEntry.ID {
-				return fmt.Errorf("the port %d requested is already in use by another challenge", gotPort.PortNo)
-			}
-		}
-	}
-
-	if len(allocatedPorts) > 0 {
-		if err = database.DeleteRelatedPorts(allocatedPorts); err != nil {
-			return fmt.Errorf("there was an error while deleting the ports which were already allocated to the challenge : %s : %s", challEntry.Name, err)
-		}
-	}
-
 	return nil
 }
 
-// Provides the Static Content Folder Name from the config
 // Takes and save the data to transaction table
 func LogTransaction(identifier string, action string, authorization string) error {
 	log.Debugf("Logging transaction for %s on %s", action, identifier)

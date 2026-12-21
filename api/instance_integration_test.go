@@ -65,7 +65,7 @@ func TestPlayerInstanceLifecycle(t *testing.T) {
 	database.Db = db
 	core.BEAST_GLOBAL_DIR = t.TempDir()
 	config.Cfg = &config.BeastConfig{CPUShares: 512, CPUsLimit: .5, Memory: 256 << 20, PidsLimit: 100,
-		AvailableServers: map[string]config.AvailableServer{schema: {Active: true, Host: core.LOCALHOST, PortRange: "38210:38211"}},
+		AvailableServers: map[string]config.AvailableServer{schema: {Active: true, Host: core.LOCALHOST, PortRange: "18210:18211"}},
 		InstanceConfig:   config.InstanceConfig{DefaultExpiration: 900, MaxExtension: 30, MaxInstancesPerUser: 1}}
 	config.Cfg.InstanceConfig.Validate()
 	auth.Init(1, 32, 3600, "test", "test-secret", []string{"author"}, []string{"admin"}, []string{"contestant"})
@@ -135,6 +135,31 @@ default_port = 8081
 	request("GET", path, alice, 404, nil)
 	request("POST", path+"/spawn", bob, 200, nil) // only two ports: teardown must release both
 	request("DELETE", path, bob, 200, nil)
+
+	// Shared deployments publish the same ports to everyone and free them on stop.
+	shared := schema + "-shared"
+	sharedDir := filepath.Join(t.TempDir(), shared)
+	check(os.Mkdir(sharedDir, 0700))
+	check(os.WriteFile(filepath.Join(sharedDir, "beast.toml"), []byte(fmt.Sprintf(`[author]
+name = "author"
+email = "author@example.com"
+[challenge.metadata]
+name = "%s"
+type = "bare"
+flag = "flag{private}"
+points = 100
+[challenge.env]
+ports = [8081]
+`, shared)), 0600))
+	check(utils.CopyFile(filepath.Join(dir, "Dockerfile"), filepath.Join(sharedDir, "Dockerfile")))
+	defer cr.RemoveImage(utils.EncodeID(shared) + ":latest")
+	check(manager.StartDeployPipeline(sharedDir, false, false, false))
+	var detail Challenge
+	request("GET", "info/challenge/"+shared, alice, 200, &detail)
+	check(manager.StartUndeployChallenge(shared, false))
+	if detail.Instanced || !slices.Equal(detail.Ports, []uint32{18210}) {
+		t.Fatalf("wrong shared deployment: %+v", detail)
+	}
 
 	// A non-default filename catches builds that silently use docker-compose.yml.
 	name := schema + "-compose"

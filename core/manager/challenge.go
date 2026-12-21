@@ -679,11 +679,6 @@ func undeployChallenge(challengeName string, purge bool) error {
 				return fmt.Errorf("error while removing challenge instance : %s", err)
 			}
 		} else {
-			// If a existing container ID is not found make sure that you atleast
-			// set the deploy status to undeployed. This earlier caused problem since if a challenge
-			// was in staging state(and deployed is cancled) then we can neither deploy new
-			// version nor we can undeploy the existing version(since it does not exist)
-			// So this....
 			if challenge.ContainerId == "" {
 				log.Warnf("No instance of challenge(%s) deployed", challengeName)
 			} else {
@@ -695,11 +690,7 @@ func undeployChallenge(challengeName string, purge bool) error {
 					err = remoteManager.StopAndRemoveContainerRemote(challenge.ContainerId, server)
 				}
 				if err != nil {
-					// This should not return from here, this should assume that
-					// the container instance does not exist and hence should update the database
-					// with the container ID.
-					p := fmt.Errorf("error while removing challenge instance : %s", err)
-					log.Error(p.Error())
+					return fmt.Errorf("remove shared runtime: %w", err)
 				}
 			}
 		}
@@ -715,11 +706,7 @@ func undeployChallenge(challengeName string, purge bool) error {
 		}
 	}
 
-	err = database.UpdateChallenge(&challenge, map[string]interface{}{
-		"status":      core.DEPLOY_STATUS["undeployed"],
-		"ContainerId": "",
-	})
-
+	err = database.RecordDeployment(&challenge, "", challenge.DeploymentType, nil)
 	if err != nil {
 		log.Error(err)
 		return fmt.Errorf("error while updating the challenge : %s", err)

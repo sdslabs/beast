@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sdslabs/beastv4/core"
 	"gorm.io/gorm"
 )
 
@@ -15,28 +16,37 @@ type Port struct {
 	PortNo      uint32 `gorm:"not null;uniqueIndex:idx_ports_server_port"`
 }
 
-// Create an entry for the port in the Port table
-// It returns an error if anything wrong happen during the
-// transaction. If the entry already exists then it does not
-// do anything and returns.
-func PortEntryGetOrCreate(port *Port) (Port, error) {
-	if port == nil || port.ChallengeID == 0 {
-		return Port{}, errors.New("persisted challenge port is required")
+// RecordDeployment replaces a shared runtime and its advertised ports together.
+func RecordDeployment(challenge *Challenge, containerID, deploymentType string, ports []uint32) error {
+	if challenge.ID == 0 {
+		return errors.New("persisted challenge required")
 	}
 	DBMux.Lock()
 	defer DBMux.Unlock()
-
-	err := Db.Transaction(func(tx *gorm.DB) error {
-		if port.Server == "" {
-			var challenge Challenge
-			if err := tx.Select("server_deployed").First(&challenge, port.ChallengeID).Error; err != nil {
-				return fmt.Errorf("resolve challenge server: %w", err)
-			}
-			port.Server = challenge.ServerDeployed
+	status := core.DEPLOY_STATUS["deployed"]
+	if containerID == "" {
+		status = core.DEPLOY_STATUS["undeployed"]
+	}
+	return Db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Challenge{}).Where("id = ?", challenge.ID).Updates(map[string]any{
+			"container_id": containerID, "deployment_type": deploymentType, "status": status, "server_deployed": challenge.ServerDeployed,
+		})
+		if result.Error != nil {
+			return result.Error
 		}
-		return tx.FirstOrCreate(port, Port{Server: port.Server, PortNo: port.PortNo}).Error
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Unscoped().Where("challenge_id = ?", challenge.ID).Delete(&Port{}).Error; err != nil {
+			return err
+		}
+		for _, port := range ports {
+			if err := tx.Create(&Port{ChallengeID: challenge.ID, Server: challenge.ServerDeployed, PortNo: port}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	})
-	return *port, err
 }
 
 func GetAllocatedPorts(challenge Challenge) ([]Port, error) {
@@ -50,17 +60,6 @@ func GetAllocatedPorts(challenge Challenge) ([]Port, error) {
 	}
 
 	return ports, nil
-}
-
-func UpdatePorts(challenge *Challenge) error {
-	if challenge == nil || challenge.ID == 0 {
-		return errors.New("persisted challenge is required")
-	}
-
-	DBMux.Lock()
-	defer DBMux.Unlock()
-
-	return Db.Unscoped().Where("challenge_id = ?", challenge.ID).Delete(&Port{}).Error
 }
 
 func DeleteRelatedPorts(portList []Port) error {
@@ -79,32 +78,4 @@ func DeleteRelatedPorts(portList []Port) error {
 	defer DBMux.Unlock()
 
 	return Db.Unscoped().Where("id IN ?", ids).Delete(&Port{}).Error
-}
-
-func MigratePortUniqueness() error {
-	if Db == nil {
-		return errors.New("database is not initialized")
-	}
-	return Db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`
-UPDATE ports
-SET server = challenges.server_deployed
-FROM challenges
-WHERE ports.challenge_id = challenges.id AND ports.server = ''`).Error; err != nil {
-			return fmt.Errorf("backfill port servers: %w", err)
-		}
-		statements := []string{
-			`ALTER TABLE ports DROP CONSTRAINT IF EXISTS uni_ports_port_no`,
-			`ALTER TABLE ports DROP CONSTRAINT IF EXISTS ports_port_no_key`,
-			`DROP INDEX IF EXISTS idx_ports_port_no`,
-			`DROP INDEX IF EXISTS uix_ports_port_no`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_ports_server_port ON ports (server, port_no)`,
-		}
-		for _, statement := range statements {
-			if err := tx.Exec(statement).Error; err != nil {
-				return fmt.Errorf("migrate port uniqueness: %w", err)
-			}
-		}
-		return nil
-	})
 }

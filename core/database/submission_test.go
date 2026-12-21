@@ -58,9 +58,6 @@ func setupSubmissionTestDB(t *testing.T) func() {
 	if err := MigrateSubmissionGuards(); err != nil {
 		t.Fatalf("migrate submission guards: %v", err)
 	}
-	if err := MigratePortUniqueness(); err != nil {
-		t.Fatalf("migrate port uniqueness: %v", err)
-	}
 	if err := MigrateChallengeIdentifiers(); err != nil {
 		t.Fatalf("migrate challenge identifiers: %v", err)
 	}

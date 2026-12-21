@@ -2,6 +2,8 @@ package manager
 
 import (
 	"bytes"
+	"errors"
+
 	"encoding/json"
 	"fmt"
 	"os"
@@ -272,19 +274,14 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			return fmt.Errorf("error while registering ports for challenge %s: %s", challenge.Name, err)
 		}
 
-		// only for backward compatibility
-		if err := database.UpdateChallenge(challenge, map[string]any{
-			"ContainerId":    primaryContainerId,
-			"DeploymentType": core.DEPLOYMENT_TYPES["docker_compose"],
-		}); err != nil {
-			return fmt.Errorf("error while updating Docker Compose challenge metadata: %s", err)
+		hostPorts := make([]uint32, 0, len(ports))
+		for _, name := range config.Challenge.Env.PortVariables {
+			hostPorts = append(hostPorts, ports[name])
 		}
-		log.Infof("Challenge %s deployed with docker-compose successfully (primary container: %s)", challengeName, primaryContainerId)
-		return nil
+		return recordRuntime(challenge, primaryContainerId, core.DEPLOYMENT_TYPES["docker_compose"], hostPorts)
 	}
 
 	var containerEnv []string
-	var containerNetwork string
 
 	for _, env := range config.Challenge.Env.EnvironmentVars {
 		containerEnv = append(containerEnv, fmt.Sprintf("%s=%s", env.Key, filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, env.Value)))
@@ -312,16 +309,16 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 
 	// Non instanced non compose challenges are managed by the containerID
 	containerConfig := cr.CreateContainerConfig{
-		PortMapping:      portMapping,
-		ImageId:          challenge.ImageId,
-		ContainerName:    utils.ProjectNameNotInstanced(config.Challenge.Metadata.Name),
-		ContainerEnv:     containerEnv,
-		ContainerNetwork: containerNetwork,
-		Traffic:          config.Challenge.Env.TrafficType(),
-		CPUShares:        config.Resources.CPUShares,
-		CPUsLimit:        config.Resources.CPUsLimit,
-		Memory:           config.Resources.Memory,
-		PidsLimit:        config.Resources.PidsLimit,
+		PortMapping:   portMapping,
+		ImageId:       challenge.ImageId,
+		ContainerName: utils.ProjectNameNotInstanced(config.Challenge.Metadata.Name),
+		ContainerEnv:  containerEnv,
+		ChallengeName: challenge.Name,
+		Traffic:       config.Challenge.Env.TrafficType(),
+		CPUShares:     config.Resources.CPUShares,
+		CPUsLimit:     config.Resources.CPUsLimit,
+		Memory:        config.Resources.Memory,
+		PidsLimit:     config.Resources.PidsLimit,
 	}
 	log.Debugf("create container config for challenge(%s): %v", config.Challenge.Metadata.Name, containerConfig)
 	var containerId string
@@ -350,11 +347,13 @@ func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 		return fmt.Errorf("error while registering ports for challenge %s: %s", challenge.Name, err)
 	}
 
-	if err = database.UpdateChallenge(challenge, map[string]any{
-		"ContainerId":    containerId,
-		"DeploymentType": core.DEPLOYMENT_TYPES["standard_docker"],
-	}); err != nil {
-		return fmt.Errorf("error while saving containerId to database : %s", err)
+	return recordRuntime(challenge, containerId, core.DEPLOYMENT_TYPES["standard_docker"], ports)
+}
+
+func recordRuntime(challenge *database.Challenge, id, kind string, ports []uint32) error {
+	challenge.ContainerId, challenge.DeploymentType = id, kind
+	if err := database.RecordDeployment(challenge, id, kind, ports); err != nil {
+		return errors.Join(err, coreUtils.CleanupChallengeContainers(challenge))
 	}
 	return nil
 }
@@ -550,8 +549,6 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 
 		return fmt.Errorf("DEPLOY ERROR: %s : %s", challengeName, err)
 	}
-
-	database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
 
 	log.Infof("CHALLENGE %s DEPLOYED SUCCESSFULLY", challengeName)
 
