@@ -96,10 +96,19 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 		return err
 	}
 
-	err = coreUtils.CleanupChallengeIfExist(config)
-	if err != nil {
-		log.Errorf("Error while cleaning up the challenge")
-		return err
+	if challenge.ContainerId != "" {
+		if err := coreUtils.StopSharedRuntime(challenge, false); err != nil {
+			return err
+		}
+		if err := database.RecordDeployment(challenge, "", challenge.DeploymentType, nil); err != nil {
+			return err
+		}
+		challenge.ContainerId = ""
+	}
+	if challenge.ImageId != "" {
+		if err := coreUtils.CleanupChallengeImage(challenge); err != nil {
+			return err
+		}
 	}
 	var (
 		imageId  string

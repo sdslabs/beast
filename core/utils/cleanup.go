@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"fmt"
 	"regexp"
 
 	"github.com/sdslabs/beastv4/core"
@@ -28,8 +27,8 @@ func CleanupLocalContainer(name string) error {
 	return nil
 }
 
-func CleanupChallengeContainers(chall *database.Challenge) error {
-	if chall.Instanced || chall.ContainerId == "" {
+func StopSharedRuntime(chall *database.Challenge, purge bool) error {
+	if chall.Instanced || (chall.ContainerId == "" && !purge) {
 		return nil
 	}
 	owner := chall.ContainerId
@@ -38,11 +37,18 @@ func CleanupChallengeContainers(chall *database.Challenge) error {
 	var err error
 	if chall.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
 		owner = utils.ProjectNameNotInstanced(chall.Name)
-		if local {
+		switch {
+		case local && purge:
+			err = cr.ComposePurgeProject(owner)
+		case local:
 			err = cr.ComposeDownProject(owner)
-		} else {
+		case purge:
+			err = remoteManager.ComposePurgeProjectRemote(owner, server)
+		default:
 			err = remoteManager.ComposeDownProjectRemote(owner, server)
 		}
+	} else if owner == "" {
+		return nil
 	} else if local {
 		err = cr.StopAndRemoveContainer(owner)
 	} else {
@@ -51,10 +57,7 @@ func CleanupChallengeContainers(chall *database.Challenge) error {
 	if err != nil {
 		return err
 	}
-	if err := cache.FreeContainerPortsOnHost(chall.ServerDeployed, owner); err != nil {
-		return err
-	}
-	return database.UpdateChallenge(chall, map[string]any{"ContainerId": ""})
+	return cache.FreeContainerPortsOnHost(chall.ServerDeployed, owner)
 }
 
 func CleanupChallengeImage(chall *database.Challenge) error {
@@ -74,29 +77,4 @@ func CleanupChallengeImage(chall *database.Challenge) error {
 	}
 
 	return database.UpdateChallenge(chall, map[string]any{"ImageId": ""})
-}
-
-func CleanupChallengeIfExist(config cfg.BeastChallengeConfig) error {
-	chall, found, err := database.FindFirstChallengeEntry("name", config.Challenge.Metadata.Name)
-	if err != nil {
-		log.Errorf("Error while database query for challenge %s", config.Challenge.Metadata.Name)
-		return err
-	}
-
-	if !found {
-		log.Info("No such challenge exist in the database")
-		return nil
-	}
-
-	err = CleanupChallengeContainers(&chall)
-	if err != nil {
-		return fmt.Errorf("Error while cleaning up the container : %v", err)
-	}
-
-	if chall.ImageId == "" {
-		log.Warn("Looks like we don't have the image ID in database for challenge, Nothing to remove")
-		return nil
-	}
-	err = CleanupChallengeImage(&chall)
-	return err
 }

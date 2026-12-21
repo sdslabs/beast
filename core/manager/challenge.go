@@ -3,7 +3,6 @@ package manager
 import (
 	"errors"
 	"fmt"
-	"github.com/sdslabs/beastv4/core/cache"
 	"path/filepath"
 	"strings"
 
@@ -621,56 +620,8 @@ func undeployChallenge(challengeName string, purge bool) error {
 		if err := KillChallengeInstances(challengeName); err != nil {
 			return fmt.Errorf("stop instances before undeploying %s: %w", challengeName, err)
 		}
-	} else {
-		if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			log.Debugf("Detected Docker Compose deployment for challenge %s", challengeName)
-
-			composeProjectName := utils.ProjectNameNotInstanced(challengeName)
-			if config.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-				if !purge {
-					err = cr.ComposeDownProject(composeProjectName)
-				} else {
-					err = cr.ComposePurgeProject(composeProjectName)
-				}
-			} else {
-				server := config.Cfg.AvailableServers[challenge.ServerDeployed]
-
-				if !purge {
-					err = remoteManager.ComposeDownProjectRemote(composeProjectName, server)
-				} else {
-					err = remoteManager.ComposePurgeProjectRemote(composeProjectName, server)
-				}
-			}
-			if err != nil {
-				log.Errorf("Error while removing challenge instance : %s", err)
-				return fmt.Errorf("error while removing challenge instance : %s", err)
-			}
-		} else {
-			if challenge.ContainerId == "" {
-				log.Warnf("No instance of challenge(%s) deployed", challengeName)
-			} else {
-				log.Debug("Removing challenge instance for ", challengeName)
-				if config.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-					err = cr.StopAndRemoveContainer(challenge.ContainerId)
-				} else {
-					server := config.Cfg.AvailableServers[challenge.ServerDeployed]
-					err = remoteManager.StopAndRemoveContainerRemote(challenge.ContainerId, server)
-				}
-				if err != nil {
-					return fmt.Errorf("remove shared runtime: %w", err)
-				}
-			}
-		}
-
-		portOwner := challenge.ContainerId
-		if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			portOwner = utils.ProjectNameNotInstanced(challengeName)
-		}
-
-		err = cache.FreeContainerPortsOnHost(challenge.ServerDeployed, portOwner)
-		if err != nil {
-			return fmt.Errorf("error while freeing ports for container %s on host %s: %s", portOwner, challenge.ServerDeployed, err)
-		}
+	} else if err := coreUtils.StopSharedRuntime(&challenge, purge); err != nil {
+		return fmt.Errorf("stop shared runtime: %w", err)
 	}
 
 	err = database.RecordDeployment(&challenge, "", challenge.DeploymentType, nil)
@@ -684,16 +635,10 @@ func undeployChallenge(challengeName string, purge bool) error {
 	// If purge is true then first cleanup the challenge image and container
 	// and then remove the challenge from the staging directory.
 	if purge {
-		configFile := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.CHALLENGE_CONFIG_FILE_NAME)
-		cfg, loadErr := config.LoadChallengeConfig(configFile)
-		err = loadErr
-		if err != nil {
-			return err
-		}
-
-		err = coreUtils.CleanupChallengeIfExist(cfg)
-		if err != nil {
-			return fmt.Errorf("error while cleaning up the challenge: %s", err)
+		if challenge.ImageId != "" {
+			if err := coreUtils.CleanupChallengeImage(&challenge); err != nil {
+				return err
+			}
 		}
 
 		log.Infof("Purging the challenge : %s", challenge.Name)
