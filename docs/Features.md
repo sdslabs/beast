@@ -3,7 +3,7 @@
 ## Challenge lifecycle
 
 - Local directories or one/more SSH-authenticated Git remotes as challenge sources.
-- Static, generated service/web/bare images, custom Dockerfiles, and constrained Compose projects.
+- Static downloads, Dockerfile-based services, and constrained Compose projects.
 - Deploy, undeploy, redeploy, purge, logs, status, health probes, and administrator-controlled container execution.
 - Bounded asynchronous worker queue with task de-duplication and surfaced failures.
 - Local and SSH Docker workers with per-worker port ranges and round-robin placement.

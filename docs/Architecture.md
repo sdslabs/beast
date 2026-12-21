@@ -14,7 +14,7 @@ Redis stores namespaced coordination data, port allocation, cached metadata, and
 
 Challenges run on the local Docker daemon or active SSH workers. Worker selection is round-robin. Remote host keys are verified from `known_hosts`; unavailable active workers fail startup rather than silently reducing capacity.
 
-Challenge builds apply CPU, memory, and PID limits. Generated service images run challenge commands as an unprivileged user unless an explicit entrypoint/custom image requires otherwise. Docker/Compose authors remain trusted because build instructions execute with Docker authority.
+Challenge runtimes have CPU, memory, and PID limits. Authors choose the image user and command in a Dockerfile or Compose definition. Build instructions execute with Docker authority.
 
 ## Request and task flow
 

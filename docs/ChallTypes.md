@@ -2,23 +2,15 @@
 
 ## Static
 
-`type = "static"` publishes files from `static_dir` (default `public`) through the shared unprivileged static service. Static challenges do not receive a runtime container or port.
+`type = "static"` publishes only declared `assets`, relative to `static_dir` or the challenge root. Static challenges do not receive a runtime container or port.
 
-## Service
+## Service, web and bare
 
-`type = "service"` hosts a program through xinetd. Set `service_path` to a regular executable/script inside the challenge and provide one or more `ports`. An optional `xinetd_conf` replaces the generated service configuration.
-
-## Web
-
-Web types begin with `web`, such as the supported PHP/Python/Node variants returned by configuration helpers. Set `web_root` and ports, or provide a validated `docker_context`/`docker_compose` for a custom web stack.
-
-## Bare/custom
-
-`type = "bare"` uses a generated base image and requires `run_cmd` or `entrypoint`. Generated `run_cmd` execution uses the unprivileged challenge user. An explicit entrypoint controls the whole container and may execute with its image user/root privileges, so it should be treated like a custom Dockerfile.
+These categories use an explicit Dockerfile or Compose project. Define the build, runtime user, and startup command in the image. For example, `_examples/service` uses socat and `_examples/xinetd-service` packages its own xinetd configuration.
 
 ## Custom Dockerfile
 
-Set `docker_context` to the Dockerfile path inside the challenge. Beast validates containment and applies build/run resource controls, but Dockerfile instructions are trusted build code with Docker-daemon impact.
+Beast uses `Dockerfile` at the challenge root by default. Set `docker_context` for a different filename. Dockerfile instructions run as trusted build code.
 
 ## Docker Compose
 
