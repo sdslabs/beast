@@ -170,23 +170,6 @@ func QueryAllChallenges() ([]Challenge, error) {
 	return challenges, tx.Error
 }
 
-func QueryAllChallengesMetadata() ([]Challenge, error) {
-	var challenges []Challenge
-
-	DBMux.RLock()
-	defer DBMux.RUnlock()
-
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	return challenges, tx.Error
-}
-
 // Queries all the challenges entries where the column represented by key
 // have the value in value.
 func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
@@ -213,34 +196,30 @@ func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
 	return challenges, nil
 }
 
-// QueryChallengeEntriesMetadata returns only selected columns: Name, ID, Tags, CreatedAt, Points, Difficulty, Instanced, InstanceExpiration, Status
-func QueryChallengeEntriesMetadata(key string, value string) ([]Challenge, error) {
-	column, err := validatedQueryColumn(key, "id", "name", "status", "container_id")
-	if err != nil {
-		return nil, err
+var ErrChallengeFilter = errors.New("unknown challenge filter")
+
+func QueryChallengeEntriesMetadata(filter, value string) ([]Challenge, error) {
+	switch filter {
+	case "", "name", "author", "score", "tag":
+	default:
+		return nil, ErrChallengeFilter
 	}
-	queryKey := fmt.Sprintf("%s = ?", column)
-
-	var challenges []Challenge
-
 	DBMux.RLock()
 	defer DBMux.RUnlock()
-
-	// Only select the required columns, but preload Tags for tag names
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Where(queryKey, value).
-		Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
+	query := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status", "pre_reqs").Preload("Tags")
+	switch filter {
+	case "name":
+		query = query.Where("name = ?", value)
+	case "score":
+		query = query.Where("points = ?", value)
+	case "author":
+		query = query.Where("author_id IN (?)", Db.Model(&User{}).Select("id").Where("username = ?", value))
+	case "tag":
+		query = query.Where("id IN (?)", Db.Table("tag_challenges").Select("challenge_id").Joins("JOIN tags ON tags.id = tag_challenges.tag_id").Where("tags.tag_name = ? AND tags.deleted_at IS NULL", value))
 	}
-
-	if tx.Error != nil {
-		return challenges, tx.Error
-	}
-
-	return challenges, nil
+	var challenges []Challenge
+	err := query.Find(&challenges).Error
+	return challenges, err
 }
 
 // Queries all the challenges entries where the column matches

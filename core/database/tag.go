@@ -51,29 +51,6 @@ func QueryRelatedChallenges(tag *Tag) ([]Challenge, error) {
 	return challenges, nil
 }
 
-// Query Related Challenges Metadata
-func QueryRelatedChallengesMetadata(tag *Tag) ([]Challenge, error) {
-	var challenges []Challenge
-	var tagName Tag
-
-	DBMux.RLock()
-	defer DBMux.RUnlock()
-
-	if err := Db.Where(&Tag{TagName: tag.TagName}).First(&tagName).Error; err != nil {
-		return nil, err
-	}
-
-	if err := Db.Model(&tagName).
-		Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Association("Challenges").
-		Find(&challenges); err != nil {
-		return challenges, err
-	}
-
-	return challenges, nil
-}
-
 // Query using map
 func QueryTags(whereMap map[string]interface{}) ([]*Tag, error) {
 	var tags []*Tag

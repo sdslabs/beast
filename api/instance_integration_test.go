@@ -90,6 +90,7 @@ type = "bare"
 instanced = true
 flag = "flag{private}"
 points = 100
+tags = ["lab"]
 [challenge.env]
 ports = [8080,8081]
 default_port = 8081
@@ -112,6 +113,13 @@ default_port = 8081
 		}
 	}
 	path := "instances/" + schema
+	for _, filter := range []string{"author&value=author", "score&value=100", "tag&value=lab"} {
+		var list []ChallengeMetadata
+		request("GET", "info/challenges?filter="+filter, alice, 200, &list)
+		if len(list) != 1 || list[0].Name != schema || !list[0].Instanced || list[0].InstanceExpiration != 900 {
+			t.Fatalf("filter %s: %+v", filter, list)
+		}
+	}
 	var first, extended InstanceResponse
 	defer manager.KillChallengeInstances(schema)
 	request("POST", path+"/spawn", alice, 200, &first)
@@ -157,6 +165,7 @@ ports = [8081]
 	var detail Challenge
 	request("GET", "info/challenge/"+shared, alice, 200, &detail)
 	check(manager.StartUndeployChallenge(shared, false))
+	request("GET", "info/challenge/"+shared, alice, 404, nil)
 	if detail.Instanced || !slices.Equal(detail.Ports, []uint32{18210}) {
 		t.Fatalf("wrong shared deployment: %+v", detail)
 	}

@@ -17,7 +17,6 @@ import (
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/utils"
-	"github.com/sdslabs/beastv4/pkg/auth"
 	fileUtils "github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -201,7 +200,7 @@ func challengeInfoHandler(c *gin.Context) {
 
 	user := c.MustGet("authenticatedUser").(database.User)
 
-	if len(challenges) > 0 && challenges[0].Status != "Undeployed" {
+	if len(challenges) > 0 && visibleChallenge(user, challenges[0]) {
 		challenge := challenges[0]
 		totalSolves, solveStatus, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
 		if err != nil {
@@ -211,12 +210,6 @@ func challengeInfoHandler(c *gin.Context) {
 			})
 			return
 		}
-		challengeTags := make([]string, len(challenge.Tags))
-
-		for index, tags := range challenge.Tags {
-			challengeTags[index] = tags.TagName
-		}
-
 		hints, err := database.QueryHintsByChallengeID(challenge.ID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, HTTPErrorResp{
@@ -253,22 +246,8 @@ func challengeInfoHandler(c *gin.Context) {
 				ports = append(ports, p.PortNo)
 			}
 		}
-		challMetadata := ChallengeMetadata{
-			Instanced:          challenge.Instanced,
-			InstanceExpiration: challenge.InstanceExpiration,
-			Name:               challenge.Name,
-			ChallId:            challenge.ID,
-			Tags:               challengeTags,
-			CreatedAt:          challenge.CreatedAt,
-			Points:             challenge.Points,
-			SolvesNumber:       totalSolves,
-			SolveStatus:        solveStatus,
-			Difficulty:         challenge.Difficulty,
-			PreRequisite:       challengeList(challenge.PreReqs),
-			DeployedStatus:     challenge.Status,
-		}
 		challengeInfo := Challenge{
-			ChallengeMetadata: challMetadata,
+			ChallengeMetadata: challengeMetadata(challenge, totalSolves, solveStatus),
 			Description:       challenge.Description,
 			Hints:             hintInfos,
 			Category:          challenge.Type,
@@ -332,140 +311,45 @@ func canViewChallengeSecrets(user *database.User, challenge *database.Challenge)
 // @Failure 500 {object} api.HTTPErrorResp
 // @Router /api/info/challenges [get]
 func challengesMetadataHandler(c *gin.Context) {
-	filter := c.Query("filter")
-	value := c.Query("value")
-
-	var challenges []database.Challenge
-	var err error
-
+	user := c.MustGet("authenticatedUser").(database.User)
 	err, state := utils.CheckTime()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, HTTPErrorResp{
-			Error: err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
 		return
 	}
-
-	authHeader := c.GetHeader("Authorization")
-
-	values := strings.Split(authHeader, " ")
-
-	if len(values) < 2 || values[0] != "Bearer" {
-		c.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "No Token Provided",
-		})
-		c.Abort()
+	if state != 1 && user.Role != core.USER_ROLES["admin"] {
+		c.JSON(http.StatusOK, HTTPPlainResp{Message: strconv.Itoa(state)})
 		return
 	}
-
-	autherr := auth.Authorize(values[1], core.ADMIN)
-
-	// If competition is yet to start returns 0
-	if state == 0 && autherr != nil {
-		c.JSON(http.StatusOK, HTTPPlainResp{
-			Message: "0",
-		})
-		return
-	}
-	// If competition has ended returns 2
-	if state == 2 && autherr != nil {
-		c.JSON(http.StatusOK, HTTPPlainResp{
-			Message: "2",
-		})
-		return
-	}
-	// If comp in ongoing
-	if state == 1 || autherr == nil {
-		if (filter == "name" || filter == "author" || filter == "score") && value != "" {
-			challenges, err = database.QueryChallengeEntriesMetadata(filter, value)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-			}
-		} else if filter == "tag" && value != "" {
-			tag := database.Tag{
-				TagName: value,
-			}
-			challenges, err = database.QueryRelatedChallengesMetadata(&tag)
-			if err != nil {
-				log.Error(err)
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-			}
-		} else {
-			challenges, err = database.QueryAllChallengesMetadata()
-			if err != nil {
-				c.JSON(http.StatusBadRequest, HTTPErrorResp{
-					Error: err.Error(),
-				})
-				return
-			}
-			if challenges == nil {
-				c.JSON(http.StatusOK, HTTPPlainResp{
-					Message: "No challenges currently in the database",
-				})
-				return
-			}
-		}
-
-		availableChallenges := make([]ChallengeMetadata, 0, len(challenges))
-
-		authHeader := c.GetHeader("Authorization")
-		username, err := utils.GetUser(authHeader)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-				Error: "No Token Provided",
-			})
+	filter, value := c.Query("filter"), c.Query("value")
+	if filter == "score" {
+		if _, err := strconv.ParseUint(value, 10, 63); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "Invalid score filter value"})
 			return
 		}
-
-		user, err := database.QueryFirstUserEntry("username", username)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-				Error: "Unauthorized user",
-			})
-			return
-		}
-
-		for _, challenge := range challenges {
-			if challenge.Status == "Undeployed" && user.Role == core.USER_ROLES["contestant"] {
-				continue
-			}
-			totalSolves, solveStatus, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
-			if err != nil {
-				log.Error(err)
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-				return
-			}
-			challengeTags := make([]string, len(challenge.Tags))
-
-			for i, tags := range challenge.Tags {
-				challengeTags[i] = tags.TagName
-			}
-
-			availableChallenges = append(availableChallenges, ChallengeMetadata{
-				Name:               challenge.Name,
-				ChallId:            challenge.ID,
-				Tags:               challengeTags,
-				CreatedAt:          challenge.CreatedAt,
-				Points:             challenge.Points,
-				SolvesNumber:       totalSolves,
-				SolveStatus:        solveStatus,
-				Difficulty:         challenge.Difficulty,
-				PreRequisite:       challengeList(challenge.PreReqs),
-				DeployedStatus:     challenge.Status,
-				Instanced:          challenge.Instanced,
-				InstanceExpiration: challenge.InstanceExpiration,
-			})
-		}
-
-		c.JSON(http.StatusOK, availableChallenges)
+	}
+	challenges, err := database.QueryChallengeEntriesMetadata(filter, value)
+	if errors.Is(err, database.ErrChallengeFilter) {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
 		return
 	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load challenge metadata"})
+		return
+	}
+	available := make([]ChallengeMetadata, 0, len(challenges))
+	for _, challenge := range challenges {
+		if !visibleChallenge(user, challenge) {
+			continue
+		}
+		solves, solved, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load solve status"})
+			return
+		}
+		available = append(available, challengeMetadata(challenge, solves, solved))
+	}
+	c.JSON(http.StatusOK, available)
 }
 
 // Returns available base images.
@@ -1559,4 +1443,21 @@ func getLeaderboardGraphHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, graphCache)
 	}
 
+}
+
+func visibleChallenge(user database.User, challenge database.Challenge) bool {
+	return challenge.Status == core.DEPLOY_STATUS["deployed"] || user.Role != core.USER_ROLES["contestant"]
+}
+
+func challengeMetadata(challenge database.Challenge, solves uint16, solved bool) ChallengeMetadata {
+	tags := make([]string, len(challenge.Tags))
+	for i, tag := range challenge.Tags {
+		tags[i] = tag.TagName
+	}
+	return ChallengeMetadata{
+		Name: challenge.Name, ChallId: challenge.ID, Tags: tags, CreatedAt: challenge.CreatedAt,
+		Points: challenge.Points, SolvesNumber: solves, SolveStatus: solved, Difficulty: challenge.Difficulty,
+		PreRequisite: challengeList(challenge.PreReqs), DeployedStatus: challenge.Status,
+		Instanced: challenge.Instanced, InstanceExpiration: challenge.InstanceExpiration,
+	}
 }
