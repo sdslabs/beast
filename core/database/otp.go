@@ -31,13 +31,6 @@ type OTP struct {
 	SentAt   time.Time
 }
 
-func ClearLegacyOTPSecrets() error {
-	if !Db.Migrator().HasColumn(&OTP{}, "code") {
-		return nil
-	}
-	return Db.Exec("UPDATE otps SET code = ''").Error
-}
-
 func IssueOTP(email, purpose string, codeHash []byte, now, expiry time.Time) error {
 	DBMux.Lock()
 	defer DBMux.Unlock()

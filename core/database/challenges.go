@@ -50,8 +50,8 @@ type Challenge struct {
 	AdditionalLinks    string `gorm:"type:text"`
 	Description        string `gorm:"type:text"`
 	Format             string `gorm:"not null"`
-	ContainerId        string `gorm:"size:64"`
-	ImageId            string `gorm:"size:64"`
+	ContainerId        string `gorm:"size:64;uniqueIndex:idx_challenges_active_container_id,where:container_id <> '' AND deleted_at IS NULL"`
+	ImageId            string `gorm:"size:64;uniqueIndex:idx_challenges_active_image_id,where:image_id <> '' AND deleted_at IS NULL"`
 	Status             string `gorm:"not null;default:'Undeployed'"`
 	DeploymentType     string `gorm:"not null;default:'standard_docker'"`
 	AuthorID           uint   `gorm:"not null"`
@@ -71,14 +71,14 @@ type UserChallenges struct {
 	ID        uint `gorm:"primaryKey"`
 	CreatedAt time.Time
 	User      User `gorm:"foreignKey:UserID"`
-	UserID    uint
+	UserID    uint `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
 
 	Challenge   Challenge `gorm:"foreignKey:ChallengeID"`
-	ChallengeID uint
-	Tries       uint   `gorm:"not null;default:0"`
-	Solved      bool   `gorm:"not null;default:false;index"`
-	Flag        string `gorm:"type:text"`
-	Cheating    bool   `gorm:"not null;default:false"`
+	ChallengeID uint      `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
+	Tries       uint      `gorm:"not null;default:0"`
+	Solved      bool      `gorm:"not null;default:false;index"`
+	Flag        string    `gorm:"type:text"`
+	Cheating    bool      `gorm:"not null;default:false"`
 }
 
 type ChallengeMaintainer struct {

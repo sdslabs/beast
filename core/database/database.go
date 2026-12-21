@@ -107,15 +107,6 @@ func Init() error {
 	if err != nil {
 		return fmt.Errorf("migrate database: %w", err)
 	}
-	if err := MigrateSubmissionGuards(); err != nil {
-		return fmt.Errorf("migrate submission guards: %w", err)
-	}
-	if err := MigrateChallengeIdentifiers(); err != nil {
-		return fmt.Errorf("migrate challenge identifiers: %w", err)
-	}
-	if err := ClearLegacyOTPSecrets(); err != nil {
-		return fmt.Errorf("clear legacy OTP secrets: %w", err)
-	}
 
 	users, err := QueryUserEntries("email", core.DEFAULT_USER_EMAIL)
 	if err != nil {

@@ -55,12 +55,6 @@ func setupSubmissionTestDB(t *testing.T) func() {
 	if err := Db.AutoMigrate(&Challenge{}, &Transaction{}, &Port{}, &Tag{}, &User{}, &UserChallenges{}, &ChallengeMaintainer{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
-	if err := MigrateSubmissionGuards(); err != nil {
-		t.Fatalf("migrate submission guards: %v", err)
-	}
-	if err := MigrateChallengeIdentifiers(); err != nil {
-		t.Fatalf("migrate challenge identifiers: %v", err)
-	}
 
 	return func() {
 		Db = previousDB

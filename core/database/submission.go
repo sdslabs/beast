@@ -12,8 +12,8 @@ import (
 type DynamicFlagClaim struct {
 	gorm.Model
 
-	ChallengeID uint   `gorm:"not null"`
-	Flag        string `gorm:"type:text;not null"`
+	ChallengeID uint   `gorm:"not null;uniqueIndex:idx_dynamic_flag_claims_challenge_flag"`
+	Flag        string `gorm:"type:text;not null;uniqueIndex:idx_dynamic_flag_claims_challenge_flag"`
 	UserID      uint   `gorm:"not null"`
 }
 
@@ -24,7 +24,7 @@ func (DynamicFlagClaim) TableName() string {
 type DynamicScoreDirty struct {
 	gorm.Model
 
-	ChallengeID  uint      `gorm:"not null"`
+	ChallengeID  uint      `gorm:"not null;uniqueIndex:idx_dynamic_score_dirty_challenge"`
 	LastSolveAt  time.Time `gorm:"not null"`
 	LastSolverID uint      `gorm:"not null"`
 }
@@ -57,77 +57,6 @@ const (
 type DynamicFlagClaimResult struct {
 	Status      DynamicFlagClaimStatus
 	ClaimedByID uint
-}
-
-func MigrateSubmissionGuards() error {
-	if err := dedupeUserChallengeRows(); err != nil {
-		return err
-	}
-
-	statements := []string{
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_challenges_user_challenge ON user_challenges (user_id, challenge_id)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_dynamic_flag_claims_challenge_flag ON dynamic_flag_claims (challenge_id, flag)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_dynamic_score_dirty_challenge ON dynamic_score_dirty (challenge_id)`,
-	}
-
-	for _, statement := range statements {
-		if err := Db.Exec(statement).Error; err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func dedupeUserChallengeRows() error {
-	return Db.Transaction(func(tx *gorm.DB) error {
-		merge := `
-WITH ranked AS (
-	SELECT
-		id,
-		user_id,
-		challenge_id,
-		SUM(tries) OVER (PARTITION BY user_id, challenge_id) AS total_tries,
-		BOOL_OR(solved) OVER (PARTITION BY user_id, challenge_id) AS any_solved,
-		ROW_NUMBER() OVER (
-			PARTITION BY user_id, challenge_id
-			ORDER BY solved DESC, created_at ASC, id ASC
-		) AS rn
-	FROM user_challenges
-),
-keepers AS (
-	SELECT id, total_tries, any_solved
-	FROM ranked
-	WHERE rn = 1
-)
-UPDATE user_challenges uc
-SET tries = keepers.total_tries,
-	solved = keepers.any_solved
-FROM keepers
-WHERE uc.id = keepers.id`
-		if err := tx.Exec(merge).Error; err != nil {
-			return fmt.Errorf("failed to merge duplicate user_challenges rows: %w", err)
-		}
-
-		removeDuplicates := `
-WITH ranked AS (
-	SELECT
-		id,
-		ROW_NUMBER() OVER (
-			PARTITION BY user_id, challenge_id
-			ORDER BY solved DESC, created_at ASC, id ASC
-		) AS rn
-	FROM user_challenges
-)
-DELETE FROM user_challenges uc
-USING ranked
-WHERE uc.id = ranked.id AND ranked.rn > 1`
-		if err := tx.Exec(removeDuplicates).Error; err != nil {
-			return fmt.Errorf("failed to delete duplicate user_challenges rows: %w", err)
-		}
-
-		return nil
-	})
 }
 
 func ReserveSubmissionAttempt(userID, challengeID uint, maxAttemptLimit int, flag string, now time.Time) (SubmissionAttemptResult, error) {
