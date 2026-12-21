@@ -507,6 +507,10 @@ func userInfoHandler(c *gin.Context) {
 		return
 	}
 
+	viewer := c.MustGet("authenticatedUser").(database.User)
+	if viewer.ID != user.ID && viewer.Role == core.USER_ROLES["contestant"] {
+		user.Email = ""
+	}
 	resp := UserResp{
 		Username:   user.Username,
 		Id:         user.ID,
@@ -545,6 +549,7 @@ func getAllUsersInfoHandler(c *gin.Context) {
 		return
 	}
 	availableUsers := make([]UsersResp, len(users))
+	showEmails := c.MustGet("authenticatedUser").(database.User).Role != core.USER_ROLES["contestant"]
 	if len(users) > 0 {
 		for index, user := range users {
 
@@ -565,6 +570,9 @@ func getAllUsersInfoHandler(c *gin.Context) {
 				return
 			}
 
+			if !showEmails {
+				user.Email = ""
+			}
 			availableUsers[index] = UsersResp{
 				Username: user.Username,
 				Id:       user.ID,

@@ -113,6 +113,17 @@ default_port = 8081
 		}
 	}
 	path := "instances/" + schema
+	var profile UserResp
+	request("GET", "info/user/alice", alice, 200, &profile)
+	if profile.Email != "alice@example.com" {
+		t.Fatal("missing own email")
+	}
+	request("GET", "info/user/alice", bob, 200, &profile)
+	var players []UsersResp
+	request("GET", "info/users", bob, 200, &players)
+	if profile.Email != "" || len(players) != 2 || players[0].Email != "" || players[1].Email != "" {
+		t.Fatal("contestant can read other players' emails")
+	}
 	for _, filter := range []string{"author&value=author", "score&value=100", "tag&value=lab"} {
 		var list []ChallengeMetadata
 		request("GET", "info/challenges?filter="+filter, alice, 200, &list)
