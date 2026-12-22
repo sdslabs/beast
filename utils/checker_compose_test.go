@@ -31,7 +31,7 @@ networks:
 
 func TestExtractPortsFromCheckerCompose(t *testing.T) {
 	path := writeCompose(t, validCheckerCompose)
-	ports, err := ExtractPortsFromCheckerCompose(path)
+	ports, err := ExtractPortsFromCheckerCompose(path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,11 +92,25 @@ func TestExtractPortsFromCheckerComposeRejections(t *testing.T) {
 				t.Fatalf("fixture does not contain %q", test.old)
 			}
 			path := writeCompose(t, strings.Replace(validCheckerCompose, test.old, test.new, 1))
-			_, err := ExtractPortsFromCheckerCompose(path)
+			_, err := ExtractPortsFromCheckerCompose(path, true)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("expected %q error, got %v", test.want, err)
 			}
 		})
+	}
+}
+
+func TestCheckerComposeWithoutSudoRequiresNoNewPrivileges(t *testing.T) {
+	const option = "    security_opt: [no-new-privileges:true]\n"
+	sshOnly := strings.Replace(validCheckerCompose, "  ssh:\n", "  ssh:\n"+option, 1)
+	for name, content := range map[string]string{"neither service": validCheckerCompose, "ssh only": sshOnly} {
+		if _, err := ExtractPortsFromCheckerCompose(writeCompose(t, content), false); err == nil || !strings.Contains(err.Error(), "must enable no-new-privileges") {
+			t.Fatalf("%s: expected a no-new-privileges error, got %v", name, err)
+		}
+	}
+	both := strings.Replace(sshOnly, "  db:\n", "  db:\n"+option, 1)
+	if _, err := ExtractPortsFromCheckerCompose(writeCompose(t, both), false); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -116,7 +130,7 @@ func TestValidateCheckerComposeResources(t *testing.T) {
 
 func TestCheckerExampleComposePassesSecurityValidation(t *testing.T) {
 	path := filepath.Join("..", "_examples", "sad-compose-redis", "docker-compose.yml")
-	if _, err := ExtractPortsFromCheckerCompose(path); err != nil {
+	if _, err := ExtractPortsFromCheckerCompose(path, true); err != nil {
 		t.Fatal(err)
 	}
 }

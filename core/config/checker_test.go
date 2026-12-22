@@ -182,6 +182,12 @@ func TestCheckerComposeRestoresFromLegacyStage(t *testing.T) {
 		t.Fatalf("restored port variable %q, want SSH_PORT", got)
 	}
 
+	// sudo is off unless the challenge asks for it.
+	restored.Challenge.Checker.Sudo = false
+	if err := restored.RestoreRuntime(stage); err == nil || !strings.Contains(err.Error(), "no-new-privileges") {
+		t.Fatalf("expected a no-new-privileges error without sudo, got %v", err)
+	}
+
 	// The same stage without a checker must fall back to the strict rules.
 	restored.Challenge.Checker = nil
 	if err := restored.RestoreRuntime(stage); err == nil {

@@ -20,6 +20,7 @@ docker_compose = "docker-compose.yml"
 default_port_var = "SSH_PORT"
 
 [challenge.checker]
+sudo = true
 timeout = 20
 
 [resource]

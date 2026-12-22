@@ -20,6 +20,7 @@ ports = [22]
 default_port = 22
 
 [challenge.checker]
+sudo = true
 share_pid = false
 
 [resource]

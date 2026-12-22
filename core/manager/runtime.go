@@ -63,7 +63,7 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		return nil, fmt.Errorf("deployment worker %q is unavailable", host)
 	}
 	// Only checker instances leave the default network and hardening. Their
-	// players need sshd and sudo, so hydra must be there to contain them.
+	// players need sshd and maybe sudo, so hydra must be there to contain them.
 	checker := instanceID != "" && config.Challenge.Checker != nil
 	if checker {
 		if err := verifyHydraNetwork(host); err != nil {
@@ -121,7 +121,7 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		if checker {
 			container.ContainerNetwork = core.HYDRA_NETWORK_NAME
 			container.CapAdd = utils.InstanceCapabilities
-			container.AllowPrivilegeEscalation = true
+			container.AllowPrivilegeEscalation = config.Challenge.Checker.Sudo
 		}
 		for i, port := range ports {
 			container.PortMapping = append(container.PortMapping, cr.PortMapping{HostPort: port, ContainerPort: env.Ports[i]})

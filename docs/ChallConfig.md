@@ -114,6 +114,7 @@ default_port = 22
 
 [challenge.checker]
 timeout = 30        # seconds, 1-120, default 30
+sudo = false        # true: players can use sudo, if the image sets it up
 share_pid = false   # true: the checker sees the player's processes, and their files at /proc/1/root/
 ```
 
@@ -128,17 +129,17 @@ Adding `[challenge.checker]`, even empty, turns the challenge into a checker cha
 
 ### Extra privileges
 
-Ordinary challenges drop every capability and can't use `sudo`. A checker challenge's instances keep these capabilities instead, and `no-new-privileges` is off because it breaks `sudo`:
+Ordinary challenges drop every capability and can't use `sudo`. A checker challenge's instances keep these capabilities instead, which `sshd` needs:
 
 `CHOWN DAC_OVERRIDE FOWNER FSETID SETUID SETGID KILL NET_BIND_SERVICE SYS_CHROOT AUDIT_WRITE`
 
-To give players `sudo`, install it in the challenge's `Dockerfile` and add a sudoers file, for example `beast ALL=(ALL) NOPASSWD:ALL` in `/etc/sudoers.d/beast` with mode 440. See `_examples/sad-perms`.
+`sudo` stays blocked by `no-new-privileges`, even if the image installs it. To give players `sudo`, set `sudo = true` under `[challenge.checker]`, install it in the challenge's `Dockerfile` and add a sudoers file, for example `beast ALL=(ALL) NOPASSWD:ALL` in `/etc/sudoers.d/beast` with mode 440. See `_examples/sad-perms`.
 
 ### Compose checker challenges
 
 The rules in [Compose environments](#compose-environments) still apply, including `cap_drop: [ALL]` and resource limits on every service, with these differences:
 
-- `cap_add` may use any capability listed above, and `no-new-privileges:true` is optional. Keep it on services that players don't log in to.
+- `cap_add` may use any capability listed above, and with `sudo = true`, `no-new-privileges:true` is optional. Keep it on services that players don't log in to.
 - The service named `ssh` is the player's machine. It publishes exactly one port, `${VARIABLE}:22`, and no other service publishes any.
 - Declare two networks: the external `hydra-net`, and one with `internal: true`. Every service lists the internal network under `networks`; only `ssh` also joins `hydra-net`.
 

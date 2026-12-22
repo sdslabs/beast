@@ -130,6 +130,7 @@ const (
 type ChallengeChecker struct {
 	Timeout  int  `toml:"timeout"`
 	SharePID bool `toml:"share_pid"` // Lets the checker see the instance's processes.
+	Sudo     bool `toml:"sudo"`      // Lets players gain root with sudo in the instance.
 }
 
 func (config *ChallengeChecker) TimeoutSeconds() int {
@@ -143,7 +144,7 @@ func (config *ChallengeChecker) TimeoutSeconds() int {
 // both when validating a challenge and when restoring one for a spawn, so the
 // two always agree.
 func (config *Challenge) prepareChecker() {
-	config.Env.checker = config.Checker != nil
+	config.Env.checker = config.Checker
 	if config.Checker != nil && config.Env.DockerCompose == "" && config.Env.DefaultPort == 0 {
 		config.Env.DefaultPort = core.SSH_PORT
 	}
@@ -381,9 +382,9 @@ type ChallengeEnv struct {
 	EnvironmentVars  []EnvironmentVar `toml:"var"`
 	Traffic          string           `toml:"traffic"`
 
-	// checker selects the Compose rules for checker challenges. It is derived
+	// checker selects the Compose rules for checker challenges. It is copied
 	// from [challenge.checker]; left unset, the stricter ordinary rules apply.
-	checker bool
+	checker *ChallengeChecker
 }
 
 func (config *ChallengeEnv) TrafficType() cr.TrafficType {
@@ -506,8 +507,10 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 			return err
 		}
 		extractPorts := utils.ExtractPortsFromCompose
-		if config.checker {
-			extractPorts = utils.ExtractPortsFromCheckerCompose
+		if config.checker != nil {
+			extractPorts = func(path string) ([]string, error) {
+				return utils.ExtractPortsFromCheckerCompose(path, config.checker.Sudo)
+			}
 		}
 		portVariables, err := extractPorts(composePath)
 		if err != nil {

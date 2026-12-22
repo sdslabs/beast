@@ -77,7 +77,7 @@ type CreateContainerConfig struct {
 	PidsLimit int64
 
 	// CapAdd and AllowPrivilegeEscalation relax the default hardening. Only
-	// checker instances use them, because their players need sshd and sudo.
+	// checker instances use them: sshd needs the capabilities, and sudo needs both.
 	CapAdd                   []string
 	AllowPrivilegeEscalation bool
 }

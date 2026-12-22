@@ -65,8 +65,9 @@ func ValidateCheckerComposeResources(composeFile string, maxMemory, maxPids int6
 }
 
 // ExtractPortsFromCheckerCompose is ExtractPortsFromCompose for checker
-// challenges. It returns the single variable that publishes SSH.
-func ExtractPortsFromCheckerCompose(composeFile string) ([]string, error) {
+// challenges. It returns the single variable that publishes SSH. Unless the
+// challenge allows sudo, every service must enable no-new-privileges.
+func ExtractPortsFromCheckerCompose(composeFile string, allowSudo bool) ([]string, error) {
 	compose, err := loadCheckerCompose(composeFile)
 	if err != nil {
 		return nil, err
@@ -76,7 +77,7 @@ func ExtractPortsFromCheckerCompose(composeFile string) ([]string, error) {
 	common := Compose{Services: services, Volumes: compose.Volumes, Secrets: compose.Secrets, Configs: compose.Configs}
 	if err := validateComposeSecurity(composeFile, common, composePolicy{
 		capabilities:         InstanceCapabilities,
-		allowPrivilegeGrants: true,
+		allowPrivilegeGrants: allowSudo,
 	}); err != nil {
 		return nil, err
 	}
