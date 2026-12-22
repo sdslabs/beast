@@ -60,6 +60,7 @@ func initGinRouter() *gin.Engine {
 		authGroup.POST("/register", register)
 		authGroup.POST("/login", login)
 		authGroup.POST("/reset-password", resetPasswordAuthorize, resetPasswordHandler)
+		authGroup.PUT("/ssh-key", authorize, updateSSHKeyHandler)
 		authGroup.POST("/send-otp", sendOTPHandler)
 		authGroup.POST("/verify-otp", verifyOTPHandler)
 		authGroup.POST("/send-otp-forget", sendOTPForForgetHandler)
