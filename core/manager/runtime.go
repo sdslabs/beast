@@ -1,12 +1,17 @@
 package manager
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
@@ -28,13 +33,31 @@ func lifecycleLock(name string) *sync.RWMutex {
 // Compose owns ports by project, Docker by container ID.
 type challengeRuntime struct {
 	host, id, owner, kind string
+	challenge, cleanupID  string
 	ports                 []uint32
 	defaultPort           uint32
+	cleanupPrepared       bool
+	cleanupPreparationErr error
 }
 
 // An empty instance ID starts the shared deployment.
 func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfig, instanceID string) (*challengeRuntime, error) {
 	host, name := challenge.ServerDeployed, challenge.Name
+	// The caller holds the local lifecycle lock. A queued shared Compose
+	// project must be gone before its reusable name can identify a new runtime.
+	pending, err := cache.PendingInstanceDeletions()
+	if err != nil {
+		return nil, fmt.Errorf("check pending runtime cleanup: %w", err)
+	}
+	for _, id := range pending {
+		instance, err := cache.GetInstance(id)
+		if err != nil {
+			return nil, fmt.Errorf("read pending runtime cleanup %s: %w", id, err)
+		}
+		if instance.ChallengeName == name {
+			return nil, fmt.Errorf("challenge %s has pending runtime cleanup", name)
+		}
+	}
 	server, ok := cfg.Cfg.AvailableServers[host]
 	if !ok || !server.Active {
 		return nil, fmt.Errorf("deployment worker %q is unavailable", host)
@@ -55,7 +78,11 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 	if err != nil {
 		return nil, fmt.Errorf("allocate ports: %w", err)
 	}
-	r := &challengeRuntime{host: host, ports: ports, defaultPort: ports[index]}
+	cleanupID := instanceID
+	if cleanupID == "" {
+		cleanupID = uuid.NewString()
+	}
+	r := &challengeRuntime{host: host, challenge: name, cleanupID: cleanupID, ports: ports, defaultPort: ports[index]}
 	project := utils.ProjectNameNotInstanced(name)
 	if instanceID != "" {
 		project = utils.ComposeDockerProjectNameInstanced(name, instanceID)
@@ -94,16 +121,20 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		} else {
 			r.id, err = remoteManager.CreateContainerFromImageRemote(container, server)
 		}
+		var cleanupErr *cr.ContainerStartCleanupError
+		if local && errors.As(err, &cleanupErr) {
+			// The local client already tried rollback with a fresh context.
+			// Keep the actual ID and reservation until a later removal succeeds.
+			r.id, r.owner = cleanupErr.ContainerID, cleanupErr.ContainerID
+			return r, errors.Join(fmt.Errorf("start %s: %w", name, err), r.retainForCleanup())
+		}
 		r.owner = r.id
 	}
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("start %s: %w", name, err), cache.FreePortsOnHost(host, ports))
 	}
 	if err := cache.AssignPortsOnHostToContainer(host, r.owner, ports); err != nil {
-		if stopErr := r.stop(); stopErr != nil {
-			return nil, errors.Join(err, stopErr)
-		}
-		return nil, errors.Join(fmt.Errorf("register ports: %w", err), cache.FreePortsOnHost(host, ports))
+		return r, errors.Join(fmt.Errorf("register ports: %w", err), r.remove())
 	}
 	return r, nil
 }
@@ -123,9 +154,82 @@ func (r challengeRuntime) stop() error {
 	return remoteManager.StopAndRemoveContainerRemote(r.id, server)
 }
 
-func (r challengeRuntime) remove() error {
+func (r *challengeRuntime) remove() error {
+	if r.cleanupID != "" {
+		// Keep the local deletion worker out of this preparation/release/ack.
+		// KillInstance already holds this mutex and has no temporary cleanup ID.
+		instanceDeletionMutex.Lock()
+		defer instanceDeletionMutex.Unlock()
+		if err := r.retainForCleanup(); err != nil {
+			return err
+		}
+	}
 	if err := r.stop(); err != nil {
 		return err
 	}
-	return cache.FreeContainerPortsOnHost(r.host, r.owner)
+	if cache.Cache == nil {
+		return fmt.Errorf("free ports for runtime %s on %s: Redis unavailable", r.id, r.host)
+	}
+	// Never rebuild ownership after this call: an error may mean the release
+	// executed but its reply was lost. Retries use only the surviving index.
+	if err := cache.FreeContainerPortsOnHost(r.host, r.owner); err != nil {
+		return err
+	}
+	if r.cleanupID != "" {
+		return cache.DeleteInstance(r.cleanupID)
+	}
+	return nil
+}
+
+// Failed starts and failed publication rollbacks share the durable deletion
+// worker. Cleanup records create no user lease; metadata and ownership survive a
+// controller restart until KillInstance confirms removal, provided this write
+// succeeds. A crash or Redis outage before persistence can still leave a runtime
+// with reserved ports but no retry record; this is not a precreation journal.
+func (r *challengeRuntime) retainForCleanup() error {
+	if r.cleanupPrepared {
+		return r.cleanupPreparationErr
+	}
+	if r.cleanupID == "" {
+		// Already-published instances have durable metadata and are retried by
+		// their caller/deletion queue; do not create a second cleanup owner.
+		return nil
+	}
+	instance := cache.Instance{
+		InstanceID: r.cleanupID, ChallengeName: r.challenge, ContainerID: r.id,
+		PortOwner: r.owner, Port: r.ports, DefaultPort: r.defaultPort,
+		ServerDeployed: r.host, DeploymentType: r.kind, ExpiresAt: time.Now(),
+	}
+	data, err := json.Marshal(instance)
+	if err != nil {
+		return err
+	}
+	if cache.Cache == nil {
+		return fmt.Errorf("cannot persist cleanup %s for %s on %s: Redis unavailable", r.cleanupID, r.id, r.host)
+	}
+	if _, err := cache.PendingInstanceDeletions(); err != nil {
+		return fmt.Errorf("prepare cleanup queue for runtime %s on %s (ports remain reserved): %w", r.id, r.host, err)
+	}
+	keys := []string{utils.InstanceToKey(r.cleanupID), utils.InstanceDeletionQueue, utils.ContainerToKey(r.host, r.owner)}
+	args := []any{data, r.cleanupID}
+	for _, port := range r.ports {
+		args = append(args, port)
+	}
+	// Validate key types before writing: Redis scripts do not roll back errors.
+	err = cache.Cache.Eval(context.Background(), `
+		redis.call("GET", KEYS[1])
+		redis.call("SISMEMBER", KEYS[2], ARGV[2])
+		redis.call("SISMEMBER", KEYS[3], "")
+		redis.call("SET", KEYS[1], ARGV[1])
+		redis.call("SADD", KEYS[2], ARGV[2])
+		for i = 3, #ARGV do redis.call("SADD", KEYS[3], ARGV[i]) end
+		return 1`, keys, args...).Err()
+	// Even a failed reply may have queued cleanup that the worker can finish.
+	// Do not replay preparation from this object and resurrect its ownership.
+	r.cleanupPrepared = true
+	if err != nil {
+		r.cleanupPreparationErr = fmt.Errorf("persist cleanup %s for runtime %s on %s (ports remain reserved): %w", r.cleanupID, r.id, r.host, err)
+		return r.cleanupPreparationErr
+	}
+	return nil
 }

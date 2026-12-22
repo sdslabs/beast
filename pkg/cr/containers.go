@@ -181,6 +181,9 @@ func (c CreateContainerConfig) DockerLabels() map[string]string {
 	return labels
 }
 
+// CreateContainerFromImage returns a nonempty ID together with a
+// ContainerStartCleanupError when a failed start could not be rolled back.
+// Such a runtime may still own its ports and must be reconciled before reuse.
 func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, error) {
 	if containerConfig == nil {
 		return "", errors.New("container configuration is required")
@@ -253,15 +256,37 @@ func CreateContainerFromImage(containerConfig *CreateContainerConfig) (string, e
 	}
 
 	if err := cli.ContainerStart(ctx, containerId, types.ContainerStartOptions{}); err != nil {
-		removeErr := cli.ContainerRemove(ctx, containerId, types.ContainerRemoveOptions{Force: true})
-		if removeErr != nil {
-			log.Errorf("Error while removing failed container %s: %s", containerId, removeErr)
-		}
-		log.Errorf("Error while starting the container : %s", err)
-		return "", err
+		return rollbackFailedContainerStart(containerId, err, cli.ContainerRemove)
 	}
 
 	return containerId, nil
+}
+
+// ContainerStartCleanupError retains runtime identity when rollback could not be
+// confirmed. Callers must retain ownership/ports until cleanup is reconciled.
+type ContainerStartCleanupError struct {
+	ContainerID string
+	StartErr    error
+	CleanupErr  error
+}
+
+func (err *ContainerStartCleanupError) Error() string {
+	return fmt.Sprintf("start container %s: %v; rollback unconfirmed: %v", err.ContainerID, err.StartErr, err.CleanupErr)
+}
+
+func (err *ContainerStartCleanupError) Unwrap() error {
+	return errors.Join(err.StartErr, err.CleanupErr)
+}
+
+func rollbackFailedContainerStart(containerID string, startErr error, remove func(context.Context, string, types.ContainerRemoveOptions) error) (string, error) {
+	// The start request's context may already be expired. Rollback gets its own
+	// bounded budget and must not inherit cancellation from that request.
+	ctx, cancel := context.WithTimeout(context.Background(), dockerAPIRequestTimeout)
+	defer cancel()
+	if err := remove(ctx, containerID, types.ContainerRemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+		return containerID, &ContainerStartCleanupError{ContainerID: containerID, StartErr: startErr, CleanupErr: err}
+	}
+	return "", startErr
 }
 
 func readOnlyBindMounts(mounts map[string]string) []mount.Mount {
