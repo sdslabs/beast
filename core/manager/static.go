@@ -3,7 +3,9 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/sdslabs/beastv4/core"
 	cfg "github.com/sdslabs/beastv4/core/config"
@@ -21,18 +23,11 @@ import (
 // The image name for the static content docker image shoule be specified in the
 // BEAST_STATIC_CONTAINER_NAME:latest variable
 // This function does not build the image for static containers.
-// The port for the deployment of the static container is specified in the variable
-// BEAST_CHALLENGES_STATIC_PORT, this port should be free and will be the port on which
-// nginx container for static files will be running.
-//
-// Each challenges have its own static file folder inside the challenges directory.
-// The whole staging area of beast configuration is mounted on the docker container
-// to serve the static files to the user. The location of the static content for each
-// challenge for staging area is $BEAST_ROOT/staging/$CHALLENGE/static
-// This directory is automatically populated with the desired challenge static files
-// when the challenge is commanded to be staged.
+// A stable, public-only root is mounted read-only at /beast. Challenge directories
+// beneath it may be added or replaced without recreating the server container.
+// The private staging root (configs and build archives) is never mounted.
 func DeployStaticContentContainer() error {
-	err := coreutils.CleanupContainerByFilter("name", core.BEAST_STATIC_CONTAINER_NAME)
+	err := coreutils.CleanupLocalContainer(core.BEAST_STATIC_CONTAINER_NAME)
 	if err != nil {
 		log.Errorf("Error while cleaning old static content container : %s", err)
 		return errors.New("CLEANUP_ERROR")
@@ -48,28 +43,21 @@ func DeployStaticContentContainer() error {
 		return errors.New("IMAGE_NOT_FOUND_ERROR")
 	}
 
-	// Remove the prefix sha256:
-	imageId := images[0].ID[7:]
-	stagingDirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR)
-	err = utils.CreateIfNotExistDir(stagingDirPath)
-	if err != nil {
-		log.Errorf("Error in validating staging mount point : %s", err)
-		return errors.New("INVALID_STAGING_AREA")
-	}
+	imageId := strings.TrimPrefix(images[0].ID, "sha256:")
 
-	beastStaticAuthFile := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STATIC_AUTH_FILE)
-	err = utils.ValidateFileExists(beastStaticAuthFile)
+	staticMount, err := staticContentMounts()
 	if err != nil {
-		p := fmt.Errorf("BEAST STATIC: Authentication file does not exist for beast static container, cannot proceed deployment")
-		log.Error(p.Error())
-		return p
+		return err
 	}
-
-	staticMount := make(map[string]string)
-	staticMount[stagingDirPath] = core.BEAST_STAGING_AREA_MOUNT_POINT
-	staticMount[beastStaticAuthFile] = filepath.Join("/", core.BEAST_STATIC_AUTH_FILE)
+	challenges, err := database.QueryAllChallenges()
+	if err != nil {
+		return fmt.Errorf("query static challenge assets: %w", err)
+	}
+	if err := reconcilePublicAssets(challenges); err != nil {
+		return err
+	}
 	portMap := cr.PortMapping{
-		ContainerPort: core.BEAST_CHALLENGES_STATIC_PORT,
+		ContainerPort: core.BEAST_STATIC_CONTAINER_PORT,
 		HostPort:      core.BEAST_CHALLENGES_STATIC_PORT,
 	}
 
@@ -78,6 +66,10 @@ func DeployStaticContentContainer() error {
 		MountsMap:     staticMount,
 		ImageId:       imageId,
 		ContainerName: core.BEAST_STATIC_CONTAINER_NAME,
+		CPUShares:     cfg.Cfg.CPUShares,
+		CPUsLimit:     cfg.Cfg.CPUsLimit,
+		Memory:        cfg.Cfg.Memory,
+		PidsLimit:     cfg.Cfg.PidsLimit,
 	}
 	containerId, err := cr.CreateContainerFromImage(&containerConfig)
 	if err != nil {
@@ -97,45 +89,190 @@ func DeployStaticContentContainer() error {
 
 // This cleans up the container deployed by DeployStaticContentContainer function
 // The image is preserved after calling the function and thus need not be build again.
-func UndeployStaticContentContainer() {
-	err := coreutils.CleanupContainerByFilter("name", core.BEAST_STATIC_CONTAINER_NAME)
+func UndeployStaticContentContainer() error {
+	err := coreutils.CleanupLocalContainer(core.BEAST_STATIC_CONTAINER_NAME)
 	if err != nil {
 		log.Errorf("Error while cleaning old static content container : %s", err)
-	} else {
-		log.Infof("Static content container undeployed")
+		return err
 	}
+	log.Infof("Static content container undeployed")
+	return nil
 }
 
-// Deploy a static challenge
-func DeployStaticChallenge(challConf *cfg.BeastChallengeConfig, challenge *database.Challenge, challengeDir string) {
-	log.Infof("Starting static challenge deploy pipeline")
-	challengeStagingRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challConf.Challenge.Metadata.Name)
-	// challengeStagingDir := filepath.Join(challengeStagingRoot, core.BEAST_STATIC_FOLDER)
-
-	// Check if the challenge is already in staged state
-	// Remove the already staged challenge and then copy the new files.
-	err := utils.ValidateDirExists(challengeStagingRoot)
-	if err == nil {
-		err = utils.RemoveDirRecursively(challengeStagingRoot)
+// reconcilePublicAssets uses a successful DB snapshot and selected staged assets
+// as authority. Validate all available stages before changing publications; an
+// unreadable or invalid stage must not trigger a destructive sweep.
+func reconcilePublicAssets(challenges []database.Challenge) error {
+	selected := make(map[string]cfg.Challenge, len(challenges))
+	for _, challenge := range challenges {
+		if !cfg.IsValidChallengeName(challenge.Name) {
+			return fmt.Errorf("invalid public challenge name %q", challenge.Name)
+		}
+		stage := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name)
+		missing := false
+		for _, path := range []string{stage, filepath.Join(stage, core.BEAST_STATIC_FOLDER)} {
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				missing = true
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("invalid static asset directory %s", path)
+			}
+		}
+		if missing {
+			continue
+		}
+		config, err := cfg.LoadChallengeConfig(filepath.Join(stage, core.CHALLENGE_CONFIG_FILE_NAME))
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
-			log.Errorf("Error while cleaning already staged static challenge %s : %s", challConf.Challenge.Metadata.Name, err)
-			return
+			return fmt.Errorf("load static assets for %s: %w", challenge.Name, err)
+		}
+		assets := config.Challenge
+		assets.Env.StaticContentDir = core.BEAST_STATIC_FOLDER
+		if err := assets.Metadata.ValidateAssets(stage, assets.Env.StaticContentDir); err != nil {
+			return fmt.Errorf("validate static assets for %s: %w", challenge.Name, err)
+		}
+		selected[challenge.Name] = assets
+	}
+	mounts, err := staticContentMounts()
+	if err != nil {
+		return err
+	}
+	for name, assets := range selected {
+		stage := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, name)
+		if err := publishAssets(stage, name, assets); err != nil {
+			return err
 		}
 	}
-
-	err = utils.CopyDirectory(challengeDir, challengeStagingRoot)
-	if err != nil {
-		log.Errorf("Error while copying to the staging directory: %s", err)
-	} else {
-		log.Infof("Challenge %s has been deployed as a static challenge", challConf.Challenge.Metadata.Name)
-
-		database.UpdateChallenge(challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
-
-		// configFile := filepath.Join(challengeStaticDir, core.CHALLENGE_CONFIG_FILE_NAME)
-		// err = os.Rename(configFile, filepath.Join(challengeStagingRoot, core.CHALLENGE_CONFIG_FILE_NAME))
-		// if err != nil {
-		// 	log.Errorf("Error while removing challenge config file: %s", err)
-		// }
-
+	for root := range mounts {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if _, ok := selected[entry.Name()]; !ok {
+				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
 	}
+	return nil
+}
+
+// staticContentMounts always returns the same public-only bind source. Never
+// replace this directory: Docker binds its inode, not its pathname.
+func staticContentMounts() (map[string]string, error) {
+	root := filepath.Join(core.BEAST_GLOBAL_DIR, "public-assets")
+	if err := makePublicDir(root, "."); err != nil {
+		return nil, err
+	}
+	return map[string]string{root: core.BEAST_STAGING_AREA_MOUNT_POINT}, nil
+}
+
+// makePublicDir explicitly sets traversal permissions despite a restrictive
+// umask, without changing permissions on private ancestors of the public root.
+func makePublicDir(root, relative string) error {
+	path := root
+	parts := strings.Split(filepath.Clean(relative), string(filepath.Separator))
+	for i := -1; i < len(parts); i++ {
+		if i >= 0 {
+			path = filepath.Join(path, parts[i])
+		}
+		if err := os.Mkdir(path, 0755); err != nil && !os.IsExist(err) {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("invalid public directory %s", path)
+		}
+		if err := os.Chmod(path, 0755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func publishAssets(src, name string, challenge cfg.Challenge) error {
+	if !cfg.IsValidChallengeName(name) {
+		return fmt.Errorf("invalid public challenge name %q", name)
+	}
+	if err := challenge.Metadata.ValidateAssets(src, challenge.Env.StaticContentDir); err != nil {
+		return err
+	}
+	mounts, err := staticContentMounts()
+	if err != nil {
+		return err
+	}
+	for root := range mounts {
+		tmp, err := os.MkdirTemp(root, ".publish-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		if err := os.Chmod(tmp, 0755); err != nil {
+			return err
+		}
+		for _, asset := range challenge.Metadata.Assets {
+			dst := filepath.Join(tmp, core.BEAST_STATIC_FOLDER, asset)
+			if err := makePublicDir(tmp, filepath.Join(core.BEAST_STATIC_FOLDER, filepath.Dir(asset))); err != nil {
+				return err
+			}
+			source, err := utils.ResolvePathWithin(filepath.Join(src, challenge.Env.StaticContentDir), asset)
+			if err != nil {
+				return err
+			}
+			if err := utils.CopyFile(source, dst); err != nil {
+				return err
+			}
+			if err := os.Chmod(dst, 0644); err != nil {
+				return err
+			}
+		}
+		if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+			return err
+		}
+		return os.Rename(tmp, filepath.Join(root, name))
+	}
+	return nil
+}
+
+// stageAssets preserves selected-assets-only staging and publishes a separate
+// copy; configs and build context must never enter the server's mount.
+func stageAssets(src, stage string, challenge cfg.Challenge) error {
+	if err := challenge.Metadata.ValidateAssets(src, challenge.Env.StaticContentDir); err != nil {
+		return err
+	}
+	dst := filepath.Join(stage, core.BEAST_STATIC_FOLDER)
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	root := filepath.Join(src, challenge.Env.StaticContentDir)
+	for _, name := range challenge.Metadata.Assets {
+		source, err := utils.ResolvePathWithin(root, name)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, name)
+		if err := makePublicDir(dst, filepath.Dir(name)); err != nil {
+			return err
+		}
+		if err := utils.CopyFile(source, target); err != nil {
+			return err
+		}
+		if err := os.Chmod(target, 0644); err != nil {
+			return err
+		}
+	}
+	challenge.Env.StaticContentDir = core.BEAST_STATIC_FOLDER
+	return publishAssets(stage, filepath.Base(stage), challenge)
 }

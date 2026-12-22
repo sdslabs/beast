@@ -1,0 +1,251 @@
+package database
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type DynamicFlagClaim struct {
+	gorm.Model
+
+	ChallengeID uint   `gorm:"not null;uniqueIndex:idx_dynamic_flag_claims_challenge_flag"`
+	Flag        string `gorm:"type:text;not null;uniqueIndex:idx_dynamic_flag_claims_challenge_flag"`
+	UserID      uint   `gorm:"not null"`
+}
+
+func (DynamicFlagClaim) TableName() string {
+	return "dynamic_flag_claims"
+}
+
+type DynamicScoreDirty struct {
+	gorm.Model
+
+	ChallengeID  uint      `gorm:"not null;uniqueIndex:idx_dynamic_score_dirty_challenge"`
+	LastSolveAt  time.Time `gorm:"not null"`
+	LastSolverID uint      `gorm:"not null"`
+}
+
+func (DynamicScoreDirty) TableName() string {
+	return "dynamic_score_dirty"
+}
+
+type SubmissionAttemptStatus uint8
+
+const (
+	SubmissionAttemptAccepted SubmissionAttemptStatus = iota
+	SubmissionAttemptAlreadySolved
+	SubmissionAttemptMaxAttempts
+)
+
+type SubmissionAttemptResult struct {
+	Status SubmissionAttemptStatus
+	Tries  uint
+}
+
+type DynamicFlagClaimStatus uint8
+
+const (
+	DynamicFlagClaimCreated DynamicFlagClaimStatus = iota
+	DynamicFlagClaimedBySameUser
+	DynamicFlagClaimedByOtherUser
+)
+
+type DynamicFlagClaimResult struct {
+	Status      DynamicFlagClaimStatus
+	ClaimedByID uint
+}
+
+func ReserveSubmissionAttempt(userID, challengeID uint, maxAttemptLimit int, flag string, now time.Time) (SubmissionAttemptResult, error) {
+	var row struct {
+		ID     uint
+		Tries  uint
+		Solved bool
+	}
+
+	tx := Db.Raw(`
+INSERT INTO user_challenges (created_at, user_id, challenge_id, tries, solved, flag, cheating)
+VALUES (?, ?, ?, 1, false, ?, false)
+ON CONFLICT (user_id, challenge_id) DO UPDATE
+SET tries = user_challenges.tries + 1,
+	flag = EXCLUDED.flag,
+	created_at = EXCLUDED.created_at
+WHERE user_challenges.solved = false
+	AND (? <= 0 OR user_challenges.tries < ?)
+RETURNING id, tries, solved`,
+		now, userID, challengeID, flag, maxAttemptLimit, maxAttemptLimit,
+	).Scan(&row)
+	if tx.Error != nil {
+		return SubmissionAttemptResult{}, tx.Error
+	}
+
+	if tx.RowsAffected > 0 {
+		return SubmissionAttemptResult{
+			Status: SubmissionAttemptAccepted,
+			Tries:  row.Tries,
+		}, nil
+	}
+
+	var existing UserChallenges
+	err := Db.Where("user_id = ? AND challenge_id = ?", userID, challengeID).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return SubmissionAttemptResult{}, fmt.Errorf("submission attempt was not persisted")
+	}
+	if err != nil {
+		return SubmissionAttemptResult{}, err
+	}
+
+	if existing.Solved {
+		return SubmissionAttemptResult{
+			Status: SubmissionAttemptAlreadySolved,
+			Tries:  existing.Tries,
+		}, nil
+	}
+
+	return SubmissionAttemptResult{
+		Status: SubmissionAttemptMaxAttempts,
+		Tries:  existing.Tries,
+	}, nil
+}
+
+// AwardSolve commits the winning submission, points and any rescore request together.
+func AwardSolve(userID, challengeID uint, flag string, dynamic bool, now time.Time) (bool, error) {
+	won := false
+	err := Db.Transaction(func(tx *gorm.DB) error {
+		// Serialize with point changes so this solver receives the delta exactly once.
+		var challenge Challenge
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("points").First(&challenge, challengeID).Error; err != nil {
+			return err
+		}
+		solve := tx.Model(&UserChallenges{}).
+			Where("user_id = ? AND challenge_id = ? AND NOT solved", userID, challengeID).
+			Updates(map[string]any{"solved": true, "flag": flag, "cheating": false, "created_at": now})
+		if solve.Error != nil || solve.RowsAffected == 0 {
+			return solve.Error
+		}
+		award := tx.Model(&User{}).Where("id = ?", userID).UpdateColumn("score", gorm.Expr("score + ?", challenge.Points))
+		if award.Error != nil {
+			return award.Error
+		}
+		if award.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		won = true
+		if dynamic {
+			return markDynamicScoreDirty(tx, challengeID, userID, now)
+		}
+		return nil
+	})
+	return won && err == nil, err
+}
+
+func MarkSubmissionCheating(userID, challengeID uint, flag string) error {
+	return Db.Model(&UserChallenges{}).
+		Where("user_id = ? AND challenge_id = ?", userID, challengeID).
+		Updates(map[string]interface{}{
+			"flag":     flag,
+			"cheating": true,
+		}).Error
+}
+
+func ClaimDynamicFlag(challengeID, userID uint, flag string, now time.Time) (DynamicFlagClaimResult, error) {
+	var row struct {
+		UserID uint
+	}
+
+	tx := Db.Raw(`
+INSERT INTO dynamic_flag_claims (created_at, updated_at, challenge_id, flag, user_id)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (challenge_id, flag) DO NOTHING
+RETURNING user_id`,
+		now, now, challengeID, flag, userID,
+	).Scan(&row)
+	if tx.Error != nil {
+		return DynamicFlagClaimResult{}, tx.Error
+	}
+
+	if tx.RowsAffected > 0 {
+		return DynamicFlagClaimResult{
+			Status:      DynamicFlagClaimCreated,
+			ClaimedByID: userID,
+		}, nil
+	}
+
+	var claim DynamicFlagClaim
+	err := Db.Where("challenge_id = ? AND flag = ?", challengeID, flag).First(&claim).Error
+	if err != nil {
+		return DynamicFlagClaimResult{}, err
+	}
+
+	if claim.UserID == userID {
+		return DynamicFlagClaimResult{
+			Status:      DynamicFlagClaimedBySameUser,
+			ClaimedByID: claim.UserID,
+		}, nil
+	}
+
+	return DynamicFlagClaimResult{
+		Status:      DynamicFlagClaimedByOtherUser,
+		ClaimedByID: claim.UserID,
+	}, nil
+}
+
+func markDynamicScoreDirty(tx *gorm.DB, challengeID, userID uint, solvedAt time.Time) error {
+	return tx.Exec(`
+INSERT INTO dynamic_score_dirty (created_at, updated_at, challenge_id, last_solve_at, last_solver_id)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (challenge_id) DO UPDATE
+SET updated_at = EXCLUDED.updated_at,
+	last_solve_at = EXCLUDED.last_solve_at,
+	last_solver_id = EXCLUDED.last_solver_id`,
+		solvedAt, solvedAt, challengeID, solvedAt, userID,
+	).Error
+}
+
+func QueryDirtyDynamicScores(limit int) ([]DynamicScoreDirty, error) {
+	var dirty []DynamicScoreDirty
+	err := Db.Order("updated_at ASC").Limit(limit).Find(&dirty).Error
+	return dirty, err
+}
+
+func ClearDynamicScoreDirty(challengeID uint, seenUpdatedAt time.Time) error {
+	return Db.Unscoped().
+		Where("challenge_id = ? AND updated_at <= ?", challengeID, seenUpdatedAt).
+		Delete(&DynamicScoreDirty{}).
+		Error
+}
+
+func CountSolvedSubmissionsForChallenge(challengeID uint) (uint, error) {
+	var count int64
+	err := Db.Table("user_challenges").
+		Joins("JOIN users ON users.id = user_challenges.user_id").
+		Where("user_challenges.challenge_id = ? AND user_challenges.solved = ? AND users.role = ?", challengeID, true, "contestant").
+		Count(&count).Error
+	return uint(count), err
+}
+
+func ApplyDynamicScoreDelta(challengeID uint, newPoints uint, delta int64) error {
+	return Db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Challenge{}).Where("id = ?", challengeID).Update("points", newPoints).Error; err != nil {
+			return err
+		}
+
+		if delta == 0 {
+			return nil
+		}
+
+		return tx.Exec(`
+UPDATE users
+SET score = CASE WHEN users.score + ? < 0 THEN 0 ELSE users.score + ? END
+FROM user_challenges
+WHERE users.id = user_challenges.user_id
+	AND user_challenges.challenge_id = ?
+	AND user_challenges.solved = true
+	AND users.role = ?`,
+			delta, delta, challengeID, "contestant",
+		).Error
+	})
+}

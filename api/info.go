@@ -1,23 +1,25 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/sdslabs/beastv4/core"
+	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
-	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/utils"
-	coreUtils "github.com/sdslabs/beastv4/core/utils"
-	"github.com/sdslabs/beastv4/pkg/auth"
 	fileUtils "github.com/sdslabs/beastv4/utils"
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 )
 
 var (
@@ -27,26 +29,26 @@ var (
 	adminLeaderboardStale = true
 	graphCache            []database.UserLeaderboardResp
 	graphCacheStale       = true
+	leaderboardCacheMu    sync.Mutex
 )
 
-// Returns port in use by beast.
-// @Summary Returns ports in use by beast by looking in the hack git repository, also returns min and max value of port allowed while specifying in beast challenge config.
-// @Description Returns the ports in use by beast, which cannot be used in creating a new challenge..
-// @Tags info
-// @Accept  json
-// @Produce json
-// @Param Authorization header string true "Bearer"
-// @Success 200 {object} api.PortsInUseResp
-// @Router /api/info/ports/used [get]
-
-func usedPortsInfoHandler(c *gin.Context) {
-	c.JSON(http.StatusOK, PortsInUseResp{
-		MinPortValue: core.ALLOWED_MIN_PORT_VALUE,
-		MaxPortValue: core.ALLOWED_MAX_PORT_VALUE,
-		PortsInUse:   cfg.USED_PORTS_LIST,
-	})
+func markLeaderboardCachesStale() {
+	leaderboardCacheMu.Lock()
+	leaderboardStale = true
+	adminLeaderboardStale = true
+	graphCacheStale = true
+	leaderboardCacheMu.Unlock()
 }
 
+// @Summary Read or purchase a challenge hint
+// @Tags info
+// @Produce json
+// @Param hintID path int true "Hint ID"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HintResponse
+// @Failure 400 {object} api.HTTPErrorResp
+// @Router /api/info/hint/{hintID} [get]
+// @Router /api/info/hint/{hintID} [post]
 func hintHandler(c *gin.Context) {
 	hintIDStr := c.Param("hintID")
 
@@ -66,7 +68,7 @@ func hintHandler(c *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(c.GetHeader("Authorization"))
+	username, err := utils.GetUser(c.GetHeader("Authorization"))
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
 			Error: "Unauthorized user",
@@ -157,19 +159,8 @@ func hintHandler(c *gin.Context) {
 		})
 		return
 	}
-	
-	oldScore := user.Score
-	newScore := oldScore - hint.Points
-	if newScore < 0 {
-		newScore = 0
-	}
 
-	if len(adminLeaderboardCache) < core.LEADERBOARD_SIZE ||
-		(len(adminLeaderboardCache) > 0 && oldScore >= adminLeaderboardCache[len(adminLeaderboardCache)-1].Score) {
-		leaderboardStale = true
-		graphCacheStale = true
-		adminLeaderboardStale = true
-	}
+	markLeaderboardCachesStale()
 
 	// Return the hint description after successfully taking it
 	c.JSON(http.StatusOK, HTTPPlainResp{
@@ -184,12 +175,12 @@ func hintHandler(c *gin.Context) {
 // @Accept  json
 // @Produce json
 // @Param Authorization header string true "Bearer"
-// @Param name query string true "Name of challenge"
-// @Success 200 {object} api.ChallengeInfoResp
+// @Param name path string true "Name of challenge"
+// @Success 200 {object} api.Challenge
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 404 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
-// @Router /api/info/challenge/info [get]
+// @Router /api/info/challenge/{name} [get]
 func challengeInfoHandler(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -207,24 +198,9 @@ func challengeInfoHandler(c *gin.Context) {
 		return
 	}
 
-	authHeader := c.GetHeader("Authorization")
-	username, err := coreUtils.GetUser(authHeader)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "No Token Provided",
-		})
-		return
-	}
+	user := c.MustGet("authenticatedUser").(database.User)
 
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
-
-	if len(challenges) > 0 && challenges[0].Status != "Undeployed" {
+	if len(challenges) > 0 && visibleChallenge(user, challenges[0]) {
 		challenge := challenges[0]
 		totalSolves, solveStatus, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
 		if err != nil {
@@ -234,12 +210,6 @@ func challengeInfoHandler(c *gin.Context) {
 			})
 			return
 		}
-		challengeTags := make([]string, len(challenge.Tags))
-
-		for index, tags := range challenge.Tags {
-			challengeTags[index] = tags.TagName
-		}
-
 		hints, err := database.QueryHintsByChallengeID(challenge.ID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, HTTPErrorResp{
@@ -262,30 +232,44 @@ func challengeInfoHandler(c *gin.Context) {
 			previousTries = 0
 
 		}
-		challMetadata := ChallengeMetadata{
-			Name:           challenge.Name,
-			ChallId:        challenge.ID,
-			Tags:           challengeTags,
-			CreatedAt:      challenge.CreatedAt,
-			Points:         challenge.Points,
-			SolvesNumber:   totalSolves,
-			SolveStatus:    solveStatus,
-			Difficulty:     challenge.Difficulty,
-			PreRequisite:   strings.Split(challenge.PreReqs, core.DELIMITER),
-			DeployedStatus: challenge.Status,
+		metadata, err := challengeMetadata(challenge, totalSolves, solveStatus)
+		if err != nil {
+			log.Errorf("resolve challenge metadata for %s: %v", challenge.Name, err)
+			c.JSON(http.StatusServiceUnavailable, HTTPErrorResp{Error: "Challenge configuration is unavailable"})
+			return
+		}
+		ports := []uint32{}
+		if challenge.Instanced {
+			instance, err := cache.GetUserInstance(fmt.Sprint(user.ID), challenge.Name)
+			if err == nil {
+				ports = instance.Port
+			} else if !errors.Is(err, redis.Nil) {
+				c.JSON(http.StatusServiceUnavailable, HTTPErrorResp{Error: "Cannot retrieve instance ports"})
+				return
+			}
+		} else {
+			for _, p := range challenge.Ports {
+				ports = append(ports, p.PortNo)
+			}
 		}
 		challengeInfo := Challenge{
-			ChallengeMetadata: challMetadata,
+			ChallengeMetadata: metadata,
 			Description:       challenge.Description,
 			Hints:             hintInfos,
 			Category:          challenge.Type,
-			Assets:            strings.Split(challenge.Assets, core.DELIMITER),
-			AdditionalLinks:   strings.Split(challenge.AdditionalLinks, core.DELIMITER),
+			Ports:             ports,
+			Assets:            challengeList(challenge.Assets),
+			AdditionalLinks:   challengeList(challenge.AdditionalLinks),
 			PreviousTries:     previousTries,
 			MaxAttemptLimit:   challenge.MaxAttemptLimit,
 			DeployedLink:      challenge.ServerDeployed,
 		}
-		if user.Role == core.USER_ROLES["contestant"] {
+		canViewSecret, err := canViewChallengeSecrets(&user, &challenge)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "DATABASE ERROR while checking challenge access."})
+			return
+		}
+		if !canViewSecret {
 			c.JSON(http.StatusOK, challengeInfo)
 			return
 		}
@@ -302,6 +286,23 @@ func challengeInfoHandler(c *gin.Context) {
 	}
 }
 
+func challengeList(value string) []string {
+	if value == "" {
+		return []string{}
+	}
+	return strings.Split(value, core.DELIMITER)
+}
+
+func canViewChallengeSecrets(user *database.User, challenge *database.Challenge) (bool, error) {
+	if user.Role == core.USER_ROLES["admin"] || challenge.AuthorID == user.ID {
+		return true, nil
+	}
+	if user.Role == core.USER_ROLES["contestant"] {
+		return false, nil
+	}
+	return database.IsChallengeMaintainer(user.ID, challenge.ID)
+}
+
 // Returns metadata about all challenges with and without filters
 // @Summary Returns metadata about all challenges with and without filters.
 // @Description Returns information about all the challenges present in the database with and without filters.
@@ -311,143 +312,63 @@ func challengeInfoHandler(c *gin.Context) {
 // @Param filter query string false "Filter parameter by which challenges are filtered"
 // @Param value query string false "Value of filtered parameter"
 // @Param Authorization header string true "Bearer"
-// @Success 200 {object} api.ChallengeInfoResp
+// @Success 200 {array} api.ChallengeMetadata
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
 // @Router /api/info/challenges [get]
 func challengesMetadataHandler(c *gin.Context) {
-	filter := c.Query("filter")
-	value := c.Query("value")
-
-	var challenges []database.Challenge
-	var err error
-
+	user := c.MustGet("authenticatedUser").(database.User)
 	err, state := utils.CheckTime()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, HTTPErrorResp{
-			Error: err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
 		return
 	}
-
-	authHeader := c.GetHeader("Authorization")
-
-	values := strings.Split(authHeader, " ")
-
-	if len(values) < 2 || values[0] != "Bearer" {
-		c.JSON(http.StatusUnauthorized, HTTPPlainResp{
-			Message: "No Token Provided",
-		})
-		c.Abort()
+	if state != 1 && user.Role != core.USER_ROLES["admin"] {
+		c.JSON(http.StatusOK, HTTPPlainResp{Message: strconv.Itoa(state)})
 		return
 	}
-
-	autherr := auth.Authorize(values[1], core.ADMIN)
-
-	// If competition is yet to start returns 0
-	if state == 0 && autherr != nil {
-		c.JSON(http.StatusOK, HTTPPlainResp{
-			Message: "0",
-		})
-		return
-	}
-	// If competition has ended returns 2
-	if state == 2 && autherr != nil {
-		c.JSON(http.StatusOK, HTTPPlainResp{
-			Message: "2",
-		})
-		return
-	}
-	// If comp in ongoing
-	if state == 1 || autherr == nil {
-		if (filter == "name" || filter == "author" || filter == "score") && value != "" {
-			challenges, err = database.QueryChallengeEntriesMetadata(filter, value)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-			}
-		} else if filter == "tag" && value != "" {
-			tag := database.Tag{
-				TagName: value,
-			}
-			challenges, err = database.QueryRelatedChallengesMetadata(&tag)
-			if err != nil {
-				log.Error(err)
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-			}
-		} else {
-			challenges, err = database.QueryAllChallengesMetadata()
-			if err != nil {
-				c.JSON(http.StatusBadRequest, HTTPErrorResp{
-					Error: err.Error(),
-				})
-				return
-			}
-			if challenges == nil {
-				c.JSON(http.StatusOK, HTTPPlainResp{
-					Message: "No challenges currently in the database",
-				})
-				return
-			}
-		}
-
-		availableChallenges := make([]ChallengeMetadata, len(challenges))
-
-		authHeader := c.GetHeader("Authorization")
-		username, err := coreUtils.GetUser(authHeader)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-				Error: "No Token Provided",
-			})
+	filter, value := c.Query("filter"), c.Query("value")
+	if filter == "score" {
+		if _, err := strconv.ParseUint(value, 10, 63); err != nil {
+			c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "Invalid score filter value"})
 			return
 		}
-
-		user, err := database.QueryFirstUserEntry("username", username)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-				Error: "Unauthorized user",
-			})
-			return
-		}
-
-		for index, challenge := range challenges {
-			if challenge.Status == "Undeployed" && user.Role == core.USER_ROLES["contestant"] {
-				continue
-			}
-			totalSolves, solveStatus, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
-			if err != nil {
-				log.Error(err)
-				c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-					Error: "DATABASE ERROR while processing the request.",
-				})
-				return
-			}
-			challengeTags := make([]string, len(challenge.Tags))
-
-			for index, tags := range challenge.Tags {
-				challengeTags[index] = tags.TagName
-			}
-
-			availableChallenges[index] = ChallengeMetadata{
-				Name:           challenge.Name,
-				ChallId:        challenge.ID,
-				Tags:           challengeTags,
-				CreatedAt:      challenge.CreatedAt,
-				Points:         challenge.Points,
-				SolvesNumber:   totalSolves,
-				SolveStatus:    solveStatus,
-				Difficulty:     challenge.Difficulty,
-				PreRequisite:   strings.Split(challenge.PreReqs, core.DELIMITER),
-				DeployedStatus: challenge.Status,
-			}
-		}
-
-		c.JSON(http.StatusOK, availableChallenges)
+	}
+	challenges, err := database.QueryChallengeEntriesMetadata(filter, value)
+	if errors.Is(err, database.ErrChallengeFilter) {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
 		return
 	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load challenge metadata"})
+		return
+	}
+	available, err := collectChallengeMetadata(user, challenges, database.GetChallengeSolveInfo)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load solve status"})
+		return
+	}
+	c.JSON(http.StatusOK, available)
+}
+
+func collectChallengeMetadata(user database.User, challenges []database.Challenge, solveInfo func(uint, uint) (uint16, bool, error)) ([]ChallengeMetadata, error) {
+	available := make([]ChallengeMetadata, 0, len(challenges))
+	for _, challenge := range challenges {
+		if !visibleChallenge(user, challenge) {
+			continue
+		}
+		solves, solved, err := solveInfo(challenge.ID, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		metadata, err := challengeMetadata(challenge, solves, solved)
+		if err != nil {
+			log.Errorf("omit unavailable challenge metadata for %s: %v", challenge.Name, err)
+			continue
+		}
+		available = append(available, metadata)
+	}
+	return available, nil
 }
 
 // Returns available base images.
@@ -462,7 +383,7 @@ func challengesMetadataHandler(c *gin.Context) {
 func availableImagesHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, AvailableImagesResp{
 		Message: "Available base images are",
-		Images:  cfg.Cfg.AllowedBaseImages,
+		Images:  config.Cfg.AllowedBaseImages,
 	})
 }
 
@@ -477,13 +398,17 @@ func availableImagesHandler(c *gin.Context) {
 // @Success 200 {object} api.LogsInfoResp
 // @Failure 400 {object} api.HTTPPlainResp
 // @Failure 500 {object} api.HTTPPlainResp
-// @Router /api/info/logs [get]
+// @Security ApiKeyAuth
+// @Router /api/manage/logs [get]
 func challengeLogsHandler(c *gin.Context) {
 	chall := c.Query("challenge")
 	if chall == "" {
 		c.JSON(http.StatusBadRequest, HTTPPlainResp{
 			Message: fmt.Sprint("challenge name cannot be empty"),
 		})
+		return
+	}
+	if !authorizeChallengeManagement(c, chall, false) {
 		return
 	}
 
@@ -507,14 +432,14 @@ func challengeLogsHandler(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Bearer"
-// @Param value formData string false "User's id"
-// @Param value query string false "username"
+// @Param user_id query int false "User ID"
+// @Param username path string true "Username"
 // @Success 200 {object} api.UserResp
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
-// @Router /api/info/user [get]
+// @Router /api/info/user/{username} [get]
 func userInfoHandler(c *gin.Context) {
-	userId := c.PostForm("user_id")
+	userId := c.Query("user_id")
 	username := c.Param("username")
 	if userId == "" && username == "" {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
@@ -524,7 +449,6 @@ func userInfoHandler(c *gin.Context) {
 	}
 	var user database.User
 	var err error
-	var parsedUserId uint
 	if userId != "" {
 		id, err := strconv.ParseUint(userId, 10, 64)
 		if err != nil {
@@ -533,10 +457,13 @@ func userInfoHandler(c *gin.Context) {
 			})
 			return
 		}
-		parsedUserId = uint(id)
 
-		user, err = database.QueryUserById(parsedUserId)
+		user, err = database.QueryUserById(uint(id))
 		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, HTTPErrorResp{Error: "User not found"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, HTTPErrorResp{
 				Error: "DATABASE ERROR while processing the request.",
 			})
@@ -545,6 +472,10 @@ func userInfoHandler(c *gin.Context) {
 	} else {
 		user, err = database.QueryFirstUserEntry("username", username)
 		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, HTTPErrorResp{Error: "User not found"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, HTTPErrorResp{
 				Error: "DATABASE ERROR while processing the request.",
 			})
@@ -552,7 +483,7 @@ func userInfoHandler(c *gin.Context) {
 		}
 	}
 
-	challenges, err := database.GetRelatedChallenges(&user)
+	solvedChallenges, err := database.GetUserSolvedChallenges(user.ID)
 	if err != nil {
 		log.Error(err)
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{
@@ -560,36 +491,29 @@ func userInfoHandler(c *gin.Context) {
 		})
 		return
 	}
-	var resp UserResp
 
-	var challNameString []string
-	for _, challenge := range challenges {
-		challNameString = append(challNameString, challenge.Name)
-	}
+	userChallenges := make([]ChallengeSolveResp, len(solvedChallenges))
+	for index, sc := range solvedChallenges {
 
-	userChallenges := make([]ChallengeSolveResp, len(challenges))
-	for index, challenge := range challenges {
-
-		challengeTags := make([]string, len(challenge.Tags))
-
-		for index, tags := range challenge.Tags {
-			challengeTags[index] = tags.TagName
+		challengeTags := make([]string, len(sc.Tags))
+		for i, tag := range sc.Tags {
+			challengeTags[i] = tag.TagName
 		}
 
 		challResp := ChallengeSolveResp{
-			Id:       challenge.ID,
-			Name:     challenge.Name,
+			Id:       sc.ChallengeID,
+			Name:     sc.Name,
 			Tags:     challengeTags,
-			Category: challenge.Type,
-			SolvedAt: challenge.CreatedAt,
-			Points:   challenge.Points,
+			Category: sc.Type,
+			SolvedAt: sc.SolvedAt,
+			Points:   sc.Points,
 		}
 		userChallenges[index] = challResp
 	}
 
 	var rank int64
 	if user.Status == 0 {
-		rank, err = database.GetUserRank(parsedUserId, user.Score, user.UpdatedAt)
+		rank, err = database.GetUserRank(user.ID, user.Score, user.UpdatedAt)
 	} else {
 		rank = 1e9
 	}
@@ -602,7 +526,11 @@ func userInfoHandler(c *gin.Context) {
 		return
 	}
 
-	resp = UserResp{
+	viewer := c.MustGet("authenticatedUser").(database.User)
+	if viewer.ID != user.ID && viewer.Role == core.USER_ROLES["contestant"] {
+		user.Email = ""
+	}
+	resp := UserResp{
 		Username:   user.Username,
 		Id:         user.ID,
 		Role:       user.Role,
@@ -623,8 +551,11 @@ func userInfoHandler(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Bearer"
-// @Param sort, order, filter
-// @Success 200 {object} api.UserResp
+// @Param sort query string false "Sort by username or score"
+// @Param order query string false "Score order: asc or desc"
+// @Param filter query string false "Filter by banned, active, or hidden"
+// @Param format query string false "Response format: json or csv"
+// @Success 200 {array} api.UsersResp
 // @Failure 404 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
 // @Router /api/info/users [get]
@@ -637,6 +568,7 @@ func getAllUsersInfoHandler(c *gin.Context) {
 		return
 	}
 	availableUsers := make([]UsersResp, len(users))
+	showEmails := c.MustGet("authenticatedUser").(database.User).Role != core.USER_ROLES["contestant"]
 	if len(users) > 0 {
 		for index, user := range users {
 
@@ -657,6 +589,9 @@ func getAllUsersInfoHandler(c *gin.Context) {
 				return
 			}
 
+			if !showEmails {
+				user.Email = ""
+			}
 			availableUsers[index] = UsersResp{
 				Username: user.Username,
 				Id:       user.ID,
@@ -886,7 +821,7 @@ func getUsersStatisticsHandler(c *gin.Context) {
 // @Param Authorization header string true "Bearer"
 // @Success 200 {object} api.CompetitionInfoResp
 // @Failure 400 {object} api.HTTPErrorResp
-// @Router /api/admin/statistics [get]
+// @Router /api/info/competition-info [get]
 func competitionInfoHandler(c *gin.Context) {
 	competitionInfo, err := config.GetCompetitionInfo()
 	if err != nil {
@@ -918,7 +853,7 @@ func competitionInfoHandler(c *gin.Context) {
 // @Param Authorization header string true "Bearer"
 // @Success 200 {object} api.TagInfoResp
 // @Failure 400 {object} api.HTTPErrorResp
-// @Router /api/admin/statistics [get]
+// @Router /api/info/tags [get]
 func tagHandler(c *gin.Context) {
 	// Optimized: Query unique tags directly from the database
 	tags, err := database.QueryAllUniqueTags()
@@ -945,22 +880,38 @@ func tagHandler(c *gin.Context) {
 // @Failure 500 {object} api.HTTPPlainResp
 // @Router /api/info/download [get]
 func serveAssets(c *gin.Context) {
-	challenge := c.Query("challenge")
+	challengeName := c.Query("challenge")
 	assetName := c.Query("asset")
-	challenge = filepath.Base(challenge)
-	assetName = filepath.Base(assetName)
-	if challenge == "" || assetName == "" {
+	if challengeName == "" || challengeName != filepath.Base(challengeName) || strings.Contains(challengeName, `\`) || assetName == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "challenge and asset parameters are required"})
 		return
 	}
-	filepath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge, core.BEAST_STATIC_FOLDER, assetName)
-	err := fileUtils.ValidateFileExists(filepath)
-	if err != nil {
+	if err, state := utils.CheckTime(); err != nil || state == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Incorrect file requested"})
+		return
+	}
+	challenge, err := database.QueryFirstChallengeEntry("name", challengeName)
+	if err != nil || !declaresAsset(challenge.Assets, assetName) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
 		return
 	}
-	c.FileAttachment(filepath, assetName)
+	staticRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
+	assetPath, err := fileUtils.ResolvePathWithin(staticRoot, assetName)
+	if err != nil || fileUtils.ValidateFileExists(assetPath) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect file requested"})
+		return
+	}
+	c.FileAttachment(assetPath, filepath.Base(assetName))
 
+}
+
+func declaresAsset(encodedAssets, requested string) bool {
+	for _, asset := range strings.Split(encodedAssets, core.DELIMITER) {
+		if asset == requested {
+			return true
+		}
+	}
+	return false
 }
 
 // This route returns the number of users in the databse with role=contestant
@@ -1017,6 +968,8 @@ func getLeaderboardHandler(c *gin.Context) {
 	}
 	if isLeaderboardFrozen {
 		if page == 1 {
+			leaderboardCacheMu.Lock()
+			defer leaderboardCacheMu.Unlock()
 			if leaderboardStale {
 				users, err := database.QueryTopUsersByFrozenScore(core.LEADERBOARD_SIZE)
 				if err != nil {
@@ -1075,6 +1028,8 @@ func getLeaderboardHandler(c *gin.Context) {
 	}
 
 	if page == 1 {
+		leaderboardCacheMu.Lock()
+		defer leaderboardCacheMu.Unlock()
 		if leaderboardStale {
 			users, err := database.QueryTopUsersByScore(core.LEADERBOARD_SIZE)
 			if err != nil {
@@ -1157,6 +1112,8 @@ func adminLeaderboardHandler(c *gin.Context) {
 		return
 	}
 	if page == 1 {
+		leaderboardCacheMu.Lock()
+		defer leaderboardCacheMu.Unlock()
 		if adminLeaderboardStale {
 			users, err := database.QueryTopUsersByScore(core.LEADERBOARD_SIZE)
 			if err != nil {
@@ -1234,8 +1191,7 @@ func freezeLeaderboardHandler(c *gin.Context) {
 			Message: "DATABASE ERROR while processing the request.",
 		})
 	}
-	leaderboardStale = true
-	graphCacheStale = true
+	markLeaderboardCachesStale()
 	c.JSON(http.StatusOK, HTTPPlainResp{
 		Message: "User leaderboard frozen successfully",
 	})
@@ -1260,8 +1216,7 @@ func unfreezeLeaderboardHandler(c *gin.Context) {
 			Message: "DATABASE ERROR while processing the request.",
 		})
 	}
-	leaderboardStale = true
-	graphCacheStale = true
+	markLeaderboardCachesStale()
 	c.JSON(http.StatusOK, HTTPPlainResp{
 		Message: "User leaderboard unfrozen successfully",
 	})
@@ -1278,9 +1233,9 @@ func unfreezeLeaderboardHandler(c *gin.Context) {
 // @Success 200 {array} api.UserSolveResp
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 500 {object} api.HTTPErrorResp
-// @Router /api/challenges/{challenge_id}/attempts [get]
+// @Router /api/info/submissions/challenge/{challenge_id} [get]
 func getChallengeAttempts(c *gin.Context) {
-	username, err := coreUtils.GetUser(c.GetHeader("Authorization"))
+	username, err := utils.GetUser(c.GetHeader("Authorization"))
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
 			Error: "Unauthorized user",
@@ -1295,8 +1250,6 @@ func getChallengeAttempts(c *gin.Context) {
 		})
 		return
 	}
-
-	isContestant := queryingUser.Role == core.USER_ROLES["contestant"]
 
 	challengeIDStr := c.Param("challenge_id")
 	challengeID, err := strconv.ParseUint(challengeIDStr, 10, 64)
@@ -1322,9 +1275,10 @@ func getChallengeAttempts(c *gin.Context) {
 		return
 	}
 
-	challengeTags := make([]string, len(challenge[0].Tags))
-	for index, tag := range challenge[0].Tags {
-		challengeTags[index] = tag.TagName
+	canViewSecrets, err := canViewChallengeSecrets(&queryingUser, &challenge[0])
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "DATABASE ERROR while checking challenge access."})
+		return
 	}
 
 	attempts, err := database.QueryChallAttempts(challengeID)
@@ -1338,7 +1292,7 @@ func getChallengeAttempts(c *gin.Context) {
 
 	resp := make([]SubmissionResp, 0, len(attempts))
 	for _, attempt := range attempts {
-		if isContestant && (!attempt.Correct || attempt.Cheating) {
+		if !canViewSecrets && (!attempt.Correct || attempt.Cheating) {
 			continue
 		}
 
@@ -1351,7 +1305,7 @@ func getChallengeAttempts(c *gin.Context) {
 			Success:   attempt.Correct,
 		}
 
-		if !isContestant {
+		if canViewSecrets {
 			submissionResp.Flag = attempt.Flag
 			submissionResp.Cheating = attempt.Cheating
 		}
@@ -1375,7 +1329,7 @@ func getChallengeAttempts(c *gin.Context) {
 // @Failure 500 {object} api.HTTPErrorResp
 // @Router /api/info/submissions/user/{user_id} [get]
 func getUserAttempts(c *gin.Context) {
-	username, err := coreUtils.GetUser(c.GetHeader("Authorization"))
+	username, err := utils.GetUser(c.GetHeader("Authorization"))
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
 			Error: "Unauthorized user",
@@ -1391,8 +1345,6 @@ func getUserAttempts(c *gin.Context) {
 		return
 	}
 
-	isContestant := user.Role == core.USER_ROLES["contestant"]
-
 	userIDStr := c.Param("user_id")
 	userID, err := strconv.ParseUint(userIDStr, 10, 64)
 	if err != nil {
@@ -1404,9 +1356,11 @@ func getUserAttempts(c *gin.Context) {
 
 	submissionUser, err := database.QueryUserById(uint(userID))
 	if err != nil {
-		c.JSON(http.StatusNotFound, HTTPErrorResp{
-			Error: "User not found",
-		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, HTTPErrorResp{Error: "User not found"})
+		} else {
+			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "DATABASE ERROR while processing the request."})
+		}
 		return
 	}
 
@@ -1427,36 +1381,47 @@ func getUserAttempts(c *gin.Context) {
 	}
 
 	resp := make([]SubmissionResp, 0, len(attempts))
+	challengeCache := make(map[uint]database.Challenge)
+	accessCache := make(map[uint]bool)
 
 	for _, attempt := range attempts {
-		if isContestant && (!attempt.Correct || attempt.Cheating) {
-			continue
+		challenge, exists := challengeCache[attempt.ChallengeID]
+		if !exists {
+			challenges, err := database.QueryChallengeEntries("id", strconv.FormatUint(uint64(attempt.ChallengeID), 10))
+			if err != nil {
+				log.Errorf("DATABASE ERROR while fetching challenge details: %s", err.Error())
+				continue
+			}
+			if len(challenges) == 0 {
+				continue
+			}
+			challenge = challenges[0]
+			challengeCache[attempt.ChallengeID] = challenge
 		}
-
-		challenge, err := database.QueryChallengeEntries("id", strconv.Itoa(int(attempt.ChallengeID)))
-		if err != nil {
-			log.Errorf("DATABASE ERROR while fetching challenge details: %s", err.Error())
-			continue
+		canViewSecrets, exists := accessCache[attempt.ChallengeID]
+		if !exists {
+			var err error
+			canViewSecrets, err = canViewChallengeSecrets(&user, &challenge)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "DATABASE ERROR while checking challenge access."})
+				return
+			}
+			accessCache[attempt.ChallengeID] = canViewSecrets
 		}
-		if len(challenge) == 0 {
+		if !canViewSecrets && (!attempt.Correct || attempt.Cheating) {
 			continue
-		}
-
-		challengeTags := make([]string, len(challenge[0].Tags))
-		for index, tag := range challenge[0].Tags {
-			challengeTags[index] = tag.TagName
 		}
 
 		submissionResp := SubmissionResp{
 			UserId:    submissionUser.ID,
 			Username:  submissionUser.Username,
-			ChallId:   challenge[0].ID,
-			ChallName: challenge[0].Name,
+			ChallId:   challenge.ID,
+			ChallName: challenge.Name,
 			SolvedAt:  attempt.SolvedAt,
 			Success:   attempt.Correct,
 		}
 
-		if !isContestant {
+		if canViewSecrets {
 			submissionResp.Flag = attempt.Flag
 			submissionResp.Cheating = attempt.Cheating
 		}
@@ -1467,7 +1432,15 @@ func getUserAttempts(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// @Summary Return leaderboard score history
+// @Tags info
+// @Produce json
+// @Security ApiKeyAuth
+// @Success 200 {array} database.UserLeaderboardResp
+// @Router /api/info/leaderboard-graph [get]
 func getLeaderboardGraphHandler(c *gin.Context) {
+	leaderboardCacheMu.Lock()
+	defer leaderboardCacheMu.Unlock()
 	var topUsers []uint
 	// TODO: Add a check for leaderboard stale to prevent stale graphs
 	// Try if graphCache and leaderboardCache can be merged.
@@ -1497,4 +1470,35 @@ func getLeaderboardGraphHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, graphCache)
 	}
 
+}
+
+func visibleChallenge(user database.User, challenge database.Challenge) bool {
+	return challenge.Status == core.DEPLOY_STATUS["deployed"] || user.Role != core.USER_ROLES["contestant"]
+}
+
+func challengeMetadata(challenge database.Challenge, solves uint16, solved bool) (ChallengeMetadata, error) {
+	// Spawn reads the staged definition, not the database's historical effective
+	// lifetime. Use that same source for legacy rows as well as new deployments.
+	expiration := challenge.InstanceExpiration
+	if challenge.Instanced && challenge.Status == core.DEPLOY_STATUS["deployed"] {
+		path := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name, core.CHALLENGE_CONFIG_FILE_NAME)
+		staged, err := config.LoadChallengeConfig(path)
+		if err != nil {
+			return ChallengeMetadata{}, err
+		}
+		expiration = staged.Challenge.Metadata.GetInstanceExpiration()
+	} else if challenge.Instanced {
+		metadata := config.ChallengeMetadata{InstanceExpiration: expiration}
+		expiration = metadata.GetInstanceExpiration()
+	}
+	tags := make([]string, len(challenge.Tags))
+	for i, tag := range challenge.Tags {
+		tags[i] = tag.TagName
+	}
+	return ChallengeMetadata{
+		Name: challenge.Name, ChallId: challenge.ID, Tags: tags, CreatedAt: challenge.CreatedAt,
+		Points: challenge.Points, SolvesNumber: solves, SolveStatus: solved, Difficulty: challenge.Difficulty,
+		PreRequisite: challengeList(challenge.PreReqs), DeployedStatus: challenge.Status,
+		Instanced: challenge.Instanced, InstanceExpiration: expiration,
+	}, nil
 }

@@ -2,10 +2,11 @@ package manager
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/sdslabs/beastv4/core"
 	cfg "github.com/sdslabs/beastv4/core/config"
@@ -16,7 +17,6 @@ import (
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
 	"github.com/sdslabs/beastv4/utils"
 
-	"github.com/BurntSushi/toml"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -41,86 +41,37 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 	challengeConfig := filepath.Join(contextDir, core.CHALLENGE_CONFIG_FILE_NAME)
 	log.Debugf("Reading challenge config from : %s", challengeConfig)
 
-	var dockerfileCtx, serviceConfig, dockerCompose string
-	dockerfileProvided := false
-
-	additionalCtx := make(map[string]string)
 	if config.Challenge.Env.DockerCompose != "" {
-		dockerCompose = filepath.Join(challengeDir, config.Challenge.Env.DockerCompose)
-		err := utils.ValidateFileExists(dockerCompose)
+		data, err := json.Marshal(config.Challenge.Env.PortVariables)
 		if err != nil {
 			return err
 		}
-		additionalCtx["docker-compose.yml"] = dockerCompose
-		log.Debug("Got docker-compose file from the challenge config")
-	} else {
-
-		if config.Challenge.Env.DockerCtx != "" {
-			dockerfileProvided = true
-			dockerfileCtx = filepath.Join(challengeDir, config.Challenge.Env.DockerCtx)
-			err := utils.ValidateFileExists(dockerfileCtx)
-			if err != nil {
-				return err
-			}
-			log.Debug("Got dockerfile context from the challenge config")
-		} else {
-			config.Challenge.Env.DockerCtx = core.DEFAULT_DOCKER_FILE
-			dockerfileCtx, err = GenerateChallengeDockerfileCtx(config)
-			if err != nil {
-				return err
-			}
-			log.Debug("Generated dockerfile context for the challenge")
+		portFile := filepath.Join(stagingDir, "compose-ports.json")
+		if err := utils.RemoveFileIfExists(portFile); err != nil {
+			return err
 		}
-
-		if config.Challenge.Metadata.Type == core.SERVICE_CHALLENGE_TYPE_NAME {
-			if config.Challenge.Env.XinetdConf != "" {
-				serviceConfig = filepath.Join(challengeDir, config.Challenge.Env.XinetdConf)
-				err := utils.ValidateFileExists(serviceConfig)
-				if err != nil {
-					return err
-				}
-				additionalCtx[core.DEFAULT_XINETD_CONF_FILE] = serviceConfig
-			}
+		if err := os.WriteFile(portFile, data, 0600); err != nil {
+			return fmt.Errorf("stage Compose ports: %w", err)
 		}
-		additionalCtx["Dockerfile"] = dockerfileCtx
 	}
 
-	// Here we try to add all the additional context that are required like xinetd.conf
-	// instead of mounting these files inside the container, since we want reproducibility
-	// in the docker build if we provide the tar file to author himself. Embedding these
-	// files inside the tar itself will make the tar build to be reproducible anywhere.
-	err = appendAdditionalFileContexts(additionalCtx, config)
-	if err != nil {
-		return fmt.Errorf("error while adding additional context : %s", err)
-	}
-
-	// Copy those additional contexts to the staging area, so we can provide them for
-	// user to download.
-	copyAdditionalContextToStaging(additionalCtx, stagingDir)
-
-	log.Debug("Copying Content to Static Folder")
-
-	staticContentDir, err := GetStaticContentDir(challengeConfig, contextDir)
-	if err != nil {
+	if err := stageAssets(contextDir, stagingDir, config.Challenge); err != nil {
 		return err
 	}
-
-	err = CopyToStaticContent(challengeName, staticContentDir)
-	if err != nil {
-		return err
-	}
-
-	log.Debug("Starting to build Tar file for the challenge to stage")
-
-	if dockerfileProvided {
-		delete(additionalCtx, "Dockerfile")
-	}
-	err = utils.Tar(contextDir, utils.Gzip, stagingDir, additionalCtx, []string{staticContentDir, filepath.Join(contextDir, core.HIDDEN)})
-	if err != nil {
-		return err
+	if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		skip := []string{filepath.Join(contextDir, core.HIDDEN)}
+		if dir := config.Challenge.Env.StaticContentDir; dir != "" {
+			skip = append(skip, filepath.Join(contextDir, dir))
+		}
+		if err := utils.Tar(contextDir, stagingDir, skip); err != nil {
+			return err
+		}
 	}
 
 	log.Debugf("Copying challenge config to staging directory")
+	if err := utils.RemoveFileIfExists(filepath.Join(stagingDir, core.CHALLENGE_CONFIG_FILE_NAME)); err != nil {
+		return fmt.Errorf("remove previous staged challenge config: %w", err)
+	}
 	err = utils.CopyFile(challengeConfig, filepath.Join(stagingDir, core.CHALLENGE_CONFIG_FILE_NAME))
 	if err != nil {
 		return fmt.Errorf("error while copying challenge config to staging : %s", err)
@@ -145,10 +96,19 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 		return err
 	}
 
-	err = coreUtils.CleanupChallengeIfExist(config)
-	if err != nil {
-		log.Errorf("Error while cleaning up the challenge")
-		return err
+	if challenge.ContainerId != "" {
+		if err := coreUtils.StopSharedRuntime(challenge, false); err != nil {
+			return err
+		}
+		if err := database.RecordDeployment(challenge, "", challenge.DeploymentType, nil); err != nil {
+			return err
+		}
+		challenge.ContainerId = ""
+	}
+	if challenge.ImageId != "" {
+		if err := coreUtils.CleanupChallengeImage(challenge); err != nil {
+			return err
+		}
 	}
 	var (
 		imageId  string
@@ -157,23 +117,12 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 	)
 	imageId = ""
 
-	challengeTag := coreUtils.EncodeID(challengeName)
+	challengeTag := utils.EncodeID(challengeName)
 	log.Printf("== Server for challenge %s : %s", challengeName, challenge.ServerDeployed)
 	if config.Challenge.Env.DockerCompose != "" {
 
 		//  Should add some validation for the compose file
-
-		if challenge.ServerDeployed != core.LOCALHOST && challenge.ServerDeployed != "" {
-
-			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
-			logBytes, buildErr = remoteManager.BuildImagesFromComposeRemote(
-				challengeName,
-				challengeTag,
-				stagedPath,
-				server,
-				noCache,
-			)
-		} else {
+		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
 			var buff *bytes.Buffer
 
 			buff, buildErr = cr.BuildImagesFromCompose(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCompose, noCache)
@@ -182,13 +131,34 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			} else {
 				logBytes = []byte("BuildImagesFromCompose returned nil buffer")
 			}
+		} else {
+			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
+			logBytes, buildErr = remoteManager.BuildImagesFromComposeRemote(
+				challengeName,
+				config.Challenge.Env.DockerCompose,
+				server,
+				noCache,
+			)
 		}
 		// For Docker Compose challenges, ensure ImageId is empty in the database
 		if err := database.UpdateChallenge(challenge, map[string]any{"ImageId": ""}); err != nil {
 			return fmt.Errorf("error while setting empty ImageId for Docker Compose challenge: %s", err)
 		}
 	} else {
-		if challenge.ServerDeployed != core.LOCALHOST && challenge.ServerDeployed != "" {
+		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
+			var buff *bytes.Buffer
+			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCtx, noCache, cr.BuildLimits{
+				CPUShares: config.Resources.CPUShares,
+				CPUs:      config.Resources.CPUsLimit,
+				Memory:    config.Resources.Memory,
+				Pids:      config.Resources.PidsLimit,
+			})
+			if buff != nil {
+				logBytes = buff.Bytes()
+			} else {
+				logBytes = []byte("BuildImageFromTarContext returned nil buffer")
+			}
+		} else {
 			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
 			stagedRemoteChallengePath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
 			remoteStagedPath := filepath.Join(stagedRemoteChallengePath, fmt.Sprintf("%s.tar.gz", challengeName))
@@ -196,32 +166,34 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			if err != nil {
 				return fmt.Errorf("error while checking if the challenge is staged on the remote server")
 			}
-			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, server)
-		} else {
-			var buff *bytes.Buffer
-			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCtx, noCache)
-			if buff != nil {
-				logBytes = buff.Bytes()
-			} else {
-				logBytes = []byte("BuildImageFromTarContext returned nil buffer")
-			}
+			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, config.Challenge.Env.DockerCtx, server, cr.BuildLimits{
+				CPUShares: config.Resources.CPUShares,
+				CPUs:      config.Resources.CPUsLimit,
+				Memory:    config.Resources.Memory,
+				Pids:      config.Resources.PidsLimit,
+			})
 		}
 	}
 	// Create logs directory for the challenge in staging directory.
 	challengeStagingLogsDir := filepath.Join(challengeStagingDir, core.BEAST_CHALLENGE_LOGS_DIR)
-	err = utils.CreateIfNotExistDir(challengeStagingLogsDir)
+	err = os.MkdirAll(challengeStagingLogsDir, 0700)
 	if err != nil {
 		log.Errorf("Could not create challenge logs directory : %s : %s", challengeStagingLogsDir, err)
 	} else if logBytes != nil {
-		logFilePath := filepath.Join(challengeStagingLogsDir, fmt.Sprintf("%s.%s.log", challengeName, time.Now().Format("20060102150405")))
-		logFile, err := os.OpenFile(logFilePath, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0755)
-		if err != nil {
-			log.Errorf("Error while writing logs to file : %s", logFilePath)
-			return fmt.Errorf("error logs generated on image build failure could not be written to the logfile")
+		if err := os.Chmod(challengeStagingLogsDir, 0700); err != nil {
+			return fmt.Errorf("secure build log directory: %w", err)
 		}
-		defer logFile.Close()
-
-		logFile.Write(logBytes)
+		logFile, err := os.CreateTemp(challengeStagingLogsDir, challengeName+".*.log")
+		if err != nil {
+			return fmt.Errorf("create build log: %w", err)
+		}
+		if _, err := logFile.Write(logBytes); err != nil {
+			_ = logFile.Close()
+			return fmt.Errorf("write build log: %w", err)
+		}
+		if err := logFile.Close(); err != nil {
+			return fmt.Errorf("close build log: %w", err)
+		}
 		log.Debug("Logs written to log file for the challenge")
 	}
 
@@ -246,116 +218,13 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 	return nil
 }
 
-// Deploy the challenge as a docker container from the image built
-// This function first collects the environment variables and
-// container config including ports, networks, resource limitations needed to spawn the container,
-// then it creates the container and finally the challenge is deployed
-//
-// This function assumes that you have validated the configuration beforehand, so it won't be
-// validated here.
 func deployChallenge(challenge *database.Challenge, config cfg.BeastChallengeConfig) error {
-	log.Debug("Starting to deploy the challenge")
-
-	challengeName := config.Challenge.Metadata.Name
-	stagingDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
-
-	if config.Challenge.Env.DockerCompose != "" {
-		// currently the first container id returned
-		var primaryContainerId string
-		var err error
-
-		composeFileName := config.Challenge.Env.DockerCompose
-
-		if challenge.ServerDeployed != core.LOCALHOST && challenge.ServerDeployed != "" {
-			server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
-			primaryContainerId, err = remoteManager.DeployContainerFromComposeRemote(challengeName, stagingDir, composeFileName, server)
-			if err != nil {
-				return fmt.Errorf("error while deploying challenge with docker-compose on remote: %v", err)
-			}
-		} else {
-			primaryContainerId, err = cr.DeployContainerFromCompose(challengeName, stagingDir, composeFileName)
-			if err != nil {
-				return fmt.Errorf("error while deploying challenge with docker-compose: %v", err)
-			}
-		}
-
-		// only for backward compatibility
-		if err := database.UpdateChallenge(challenge, map[string]any{
-			"ContainerId":    primaryContainerId,
-			"DeploymentType": core.DEPLOYMENT_TYPES["docker_compose"],
-		}); err != nil {
-			return fmt.Errorf("error while updating Docker Compose challenge metadata: %s", err)
-		}
-		log.Infof("Challenge %s deployed with docker-compose successfully (primary container: %s)", challengeName, primaryContainerId)
-		return nil
-	}
-
-	staticMount := make(map[string]string)
-	var staticMountDir string
-	if challenge.ServerDeployed == core.LOCALHOST || challenge.ServerDeployed == "" {
-		staticMountDir = filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, config.Challenge.Metadata.Name, core.BEAST_STATIC_FOLDER)
-	} else {
-		staticMountDir = filepath.Join("$HOME/.beast", core.BEAST_STAGING_DIR, config.Challenge.Metadata.Name, core.BEAST_STATIC_FOLDER)
-	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-	staticMount[staticMountDir] = filepath.Join("/challenge", relativeStaticContentDir)
-	log.Debugf("Static mount config for deploy : %s", staticMount)
-
-	var containerEnv []string
-	var containerNetwork string
-
-	for _, env := range config.Challenge.Env.EnvironmentVars {
-		containerEnv = append(containerEnv, fmt.Sprintf("%s=%s", env.Key, filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, env.Value)))
-	}
-
-	log.Debugf("Container config for challenge %s are: CPU(%d), Memory(%d), PidsLimit(%d)",
-		config.Challenge.Metadata.Name,
-		config.Resources.CPUShares,
-		config.Resources.Memory,
-		config.Resources.PidsLimit,
-	)
-
-	portMapping, err := config.Challenge.Env.GetPortMappings()
+	runtime, err := startRuntime(challenge, &config, "")
 	if err != nil {
-		return fmt.Errorf("error while parsing port mapping for the challenge %s: %s", config.Challenge.Metadata.Name, err)
+		return err
 	}
-
-	containerConfig := cr.CreateContainerConfig{
-		PortMapping:      portMapping,
-		MountsMap:        staticMount,
-		ImageId:          challenge.ImageId,
-		ContainerName:    coreUtils.EncodeID(config.Challenge.Metadata.Name),
-		ContainerEnv:     containerEnv,
-		ContainerNetwork: containerNetwork,
-		Traffic:          config.Challenge.Env.TrafficType(),
-		CPUShares:        config.Resources.CPUShares,
-		Memory:           config.Resources.Memory,
-		PidsLimit:        config.Resources.PidsLimit,
-	}
-	log.Debugf("create container config for challenge(%s): %v", config.Challenge.Metadata.Name, containerConfig)
-	var containerId string
-	if challenge.ServerDeployed == core.LOCALHOST || challenge.ServerDeployed == "" {
-		containerId, err = cr.CreateContainerFromImage(&containerConfig)
-	} else {
-		server := cfg.Cfg.AvailableServers[challenge.ServerDeployed]
-		containerId, err = remoteManager.CreateContainerFromImageRemote(containerConfig, server)
-	}
-
-	if err != nil {
-		if containerId != "" {
-			return fmt.Errorf("error while starting the container : %s", err)
-		}
-		return fmt.Errorf("error while trying to create a container for the challenge: %s", err)
-	}
-
-	if err = database.UpdateChallenge(challenge, map[string]any{
-		"ContainerId":    containerId,
-		"DeploymentType": core.DEPLOYMENT_TYPES["standard_docker"],
-	}); err != nil {
-		return fmt.Errorf("error while saving containerId to database : %s", err)
+	if err := database.RecordDeployment(challenge, runtime.id, runtime.kind, runtime.ports); err != nil {
+		return errors.Join(err, runtime.remove())
 	}
 	return nil
 }
@@ -393,10 +262,12 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	}
 
 	challengeName := filepath.Base(challengeDir)
+	lock := lifecycleLock(challengeName)
+	lock.Lock()
+	defer lock.Unlock()
 	configFile := filepath.Join(challengeDir, core.CHALLENGE_CONFIG_FILE_NAME)
 
-	var config cfg.BeastChallengeConfig
-	_, err := toml.DecodeFile(configFile, &config)
+	config, err := cfg.LoadChallengeConfig(configFile)
 	if err != nil {
 		log.Errorf("Error while loading beast config for challenge %s : %s", challengeName, err)
 		return fmt.Errorf("CONFIG ERROR: %s : %s", challengeName, err)
@@ -404,9 +275,11 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 
 	if !skipStage {
 		err = config.ValidateRequiredFields(challengeDir)
-		if err != nil {
-			return fmt.Errorf("an error occured while validating the config file : %s, cannot continue with pipeline", err)
-		}
+	} else if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		err = config.RestoreRuntime(challengeDir)
+	}
+	if err != nil {
+		return fmt.Errorf("validate challenge %s: %w", challengeName, err)
 	}
 
 	// Validate challenge directory name with the name of the challenge
@@ -419,13 +292,18 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		return fmt.Errorf("CONFIG ERROR: %s : Inconsistent configuration name and challengeName", challengeName)
 	}
 
-	challenge, err := database.QueryFirstChallengeEntry("name", config.Challenge.Metadata.Name)
+	challenge, _, err := database.FindFirstChallengeEntry("name", config.Challenge.Metadata.Name)
 	if err != nil {
 		log.Errorf("Error while querying challenge %s : %s", config.Challenge.Metadata.Name, err)
 		return fmt.Errorf("DB ERROR: %s : %s", challengeName, err)
 	}
 
-	// Using the challenge dir we got, update the database entries for the challenge.
+	if challenge.Instanced && challenge.Status == core.DEPLOY_STATUS["deployed"] {
+		return fmt.Errorf("challenge %s is already deployed; use redeploy", challengeName)
+	}
+	if challenge.ID != 0 && challenge.Instanced != config.Challenge.Metadata.Instanced {
+		return fmt.Errorf("cannot change instancing mode for existing challenge %s", challengeName)
+	}
 	err = UpdateOrCreateChallengeDbEntry(&challenge, config, "")
 	if err != nil {
 		log.Errorf("An error occured while creating db entry for challenge :: %s", challengeName)
@@ -433,15 +311,13 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		return fmt.Errorf("DB ERROR: %s : %s", challengeName, err)
 	}
 
-	// Check if the challenge type is static, if it is traditional deploy pipeline would not
-	// follow, rather we would follow a static challenge deploy pipeline.
 	if config.Challenge.Metadata.Type == core.STATIC_CHALLENGE_TYPE_NAME {
 		if !skipStage {
-			// Deploy pipeline for static challenge will follow.
-			log.Infof("Deploy static challenge request.")
-			DeployStaticChallenge(&config, &challenge, challengeDir)
+			if err := stageChallenge(challengeDir, &config); err != nil {
+				return err
+			}
 		}
-		return nil
+		return database.UpdateChallenge(&challenge, map[string]any{"status": core.DEPLOY_STATUS["deployed"]})
 	}
 
 	// Look into the database to check if the deploy is already in progress
@@ -449,7 +325,6 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 	// deploying
 	if challenge.Status != core.DEPLOY_STATUS["undeployed"] &&
 		challenge.Status != core.DEPLOY_STATUS["deployed"] &&
-		challenge.Status != core.DEPLOY_STATUS["queued"] &&
 		challenge.Status != "" {
 		log.Errorf("Deploy for %s already in progress, wait and check for the status(cur: %s)", challengeName, challenge.Status)
 		return fmt.Errorf("PIPELINE START ERROR: %s : Deploy already in progress. Current Status : %s", challengeName, challenge.Status)
@@ -472,13 +347,16 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
 			return fmt.Errorf("STAGING ERROR: %s : %s", challengeName, err)
 		}
-		if challenge.ServerDeployed != core.LOCALHOST && challenge.ServerDeployed != "" {
-			remoteManager.StageChallRemote(cfg.Cfg.AvailableServers[challenge.ServerDeployed], challenge)
+		if !cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
+			if err := remoteManager.StageChallRemote(cfg.Cfg.AvailableServers[challenge.ServerDeployed], challenge); err != nil {
+				database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
+				return fmt.Errorf("stage challenge on %s: %w", challenge.ServerDeployed, err)
+			}
 		}
 	} else {
 		log.Debugf("Checking if challenge already staged")
-		if challenge.ServerDeployed != core.LOCALHOST && challenge.ServerDeployed != "" {
-			err := remoteManager.ValidateFileRemoteExists(cfg.Cfg.AvailableServers[challenge.ServerDeployed], stagedRemoteChallengePath)
+		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
+			err = utils.ValidateFileExists(stagedChallengePath)
 			if err != nil {
 				msg := "Challenge not already in staged(but skipping asked), could not proceed further"
 				log.WithFields(log.Fields{
@@ -488,7 +366,7 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 				return fmt.Errorf("STAGING ERROR: %s : %s", challengeName, msg)
 			}
 		} else {
-			err = utils.ValidateFileExists(stagedChallengePath)
+			err = remoteManager.ValidateFileRemoteExists(cfg.Cfg.AvailableServers[challenge.ServerDeployed], stagedRemoteChallengePath)
 			if err != nil {
 				msg := "Challenge not already in staged(but skipping asked), could not proceed further"
 				log.WithFields(log.Fields{
@@ -515,11 +393,15 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		}
 
 	} else {
-		if challenge.ImageId == "" {
+		if config.Challenge.Env.DockerCompose == "" && challenge.ImageId == "" {
 			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
 			return fmt.Errorf("COMMIT ERROR: Cannot skip commit step, no Image ID found for challenge.")
 		}
 		log.Debugf("Skipping commit phase")
+	}
+
+	if challenge.Instanced {
+		return database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
 	}
 
 	database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deploying"]})
@@ -535,8 +417,6 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		return fmt.Errorf("DEPLOY ERROR: %s : %s", challengeName, err)
 	}
 
-	database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
-
 	log.Infof("CHALLENGE %s DEPLOYED SUCCESSFULLY", challengeName)
 
 	return nil
@@ -544,13 +424,16 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 
 // This is just a decorator function over bootstrapDeployPipeline and generate
 // notifications to slack on the basis of the result of the deploy pipeline.
-func StartDeployPipeline(challengeDir string, skipStage bool, skipCommit bool, noCache bool) {
+func StartDeployPipeline(challengeDir string, skipStage bool, skipCommit bool, noCache bool) error {
 	challengeName := filepath.Base(challengeDir)
 	var sendNotificationError error
 
 	err := bootstrapDeployPipeline(challengeDir, skipStage, skipCommit, noCache)
 	if err != nil {
-		sendNotificationError = notify.SendNotification(notify.Error, err.Error())
+		if notificationErr := notify.SendNotification(notify.Error, err.Error()); notificationErr != nil {
+			log.Warnf("%s: failure notification could not be sent: %v", challengeName, notificationErr)
+		}
+		return err
 	} else {
 		msg := fmt.Sprintf("DEPLOY SUCCESS : %s : Challenge deployment pipeline successful.", challengeName)
 		sendNotificationError = notify.SendNotification(notify.Success, msg)
@@ -559,4 +442,5 @@ func StartDeployPipeline(challengeDir string, skipStage bool, skipCommit bool, n
 	if sendNotificationError == nil {
 		log.Debugf("%s: Notification sent", challengeName)
 	}
+	return nil
 }

@@ -1,21 +1,14 @@
 package database
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"html/template"
-	"io/ioutil"
-	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
-	"github.com/araddon/dateparse"
-
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
-	tools "github.com/sdslabs/beastv4/templates"
 	log "github.com/sirupsen/logrus"
 
 	"gorm.io/gorm"
@@ -46,44 +39,51 @@ import (
 type Challenge struct {
 	gorm.Model
 
-	Name            string `gorm:"not null;type:varchar(64);unique"`
-	DynamicFlag     bool   `gorm:"not null;default:false"`
-	Flag            string `gorm:"type:text"`
-	Type            string `gorm:"type:varchar(64)"`
-	Difficulty      string `gorm:"not null;default:'medium'"`
-	MaxAttemptLimit int    `gorm:"default:-1"`
-	PreReqs         string `gorm:"type:text"`
-	Assets          string `gorm:"type:text"`
-	AdditionalLinks string `gorm:"type:text"`
-	Description     string `gorm:"type:text"`
-	Format          string `gorm:"not null"`
-	ContainerId     string `gorm:"size:64;unique"`
-	ImageId         string `gorm:"size:64;unique"`
-	Status          string `gorm:"not null;default:'Undeployed'"`
-	DeploymentType  string `gorm:"not null;default:'standard_docker'"`
-	AuthorID        uint   `gorm:"not null"`
-	HealthCheck     uint   `gorm:"not null;default:1"`
-	Points          uint   `gorm:"default:0"`
-	MaxPoints       uint   `gorm:"default:0"`
-	MinPoints       uint   `gorm:"default:0"`
-	Ports           []Port
-	Tags            []*Tag  `gorm:"many2many:tag_challenges;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
-	Users           []*User `gorm:"many2many:user_challenges;"`
-	ServerDeployed  string  `gorm:"type:varchar(64)"`
+	Name               string `gorm:"not null;type:varchar(64);unique"`
+	DynamicFlag        bool   `gorm:"not null;default:false"`
+	Flag               string `gorm:"type:text"`
+	Type               string `gorm:"type:varchar(64)"`
+	Difficulty         string `gorm:"not null;default:'medium'"`
+	MaxAttemptLimit    int    `gorm:"default:-1"`
+	PreReqs            string `gorm:"type:text"`
+	Assets             string `gorm:"type:text"`
+	AdditionalLinks    string `gorm:"type:text"`
+	Description        string `gorm:"type:text"`
+	Format             string `gorm:"not null"`
+	ContainerId        string `gorm:"size:64;uniqueIndex:idx_challenges_active_container_id,where:container_id <> '' AND deleted_at IS NULL"`
+	ImageId            string `gorm:"size:64;uniqueIndex:idx_challenges_active_image_id,where:image_id <> '' AND deleted_at IS NULL"`
+	Status             string `gorm:"not null;default:'Undeployed'"`
+	DeploymentType     string `gorm:"not null;default:'standard_docker'"`
+	AuthorID           uint   `gorm:"not null"`
+	HealthCheck        uint   `gorm:"not null;default:1"`
+	Points             uint   `gorm:"default:0"`
+	MaxPoints          uint   `gorm:"default:0"`
+	MinPoints          uint   `gorm:"default:0"`
+	Ports              []Port
+	Tags               []*Tag  `gorm:"many2many:tag_challenges;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	Users              []*User `gorm:"many2many:challenge_maintainers;"`
+	ServerDeployed     string  `gorm:"type:varchar(64)"`
+	Instanced          bool    `gorm:"not null;default:false"`
+	InstanceExpiration int64   `gorm:"default:0"`
 }
 
 type UserChallenges struct {
 	ID        uint `gorm:"primaryKey"`
 	CreatedAt time.Time
 	User      User `gorm:"foreignKey:UserID"`
-	UserID    uint
+	UserID    uint `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
 
 	Challenge   Challenge `gorm:"foreignKey:ChallengeID"`
-	ChallengeID uint
-	Tries       uint   `gorm:"not null;default:0"`
-	Solved      bool   `gorm:"not null;default:false;index"`
-	Flag        string `gorm:"type:text"`
-	Cheating    bool   `gorm:"not null;default:false"`
+	ChallengeID uint      `gorm:"uniqueIndex:idx_user_challenges_user_challenge"`
+	Tries       uint      `gorm:"not null;default:0"`
+	Solved      bool      `gorm:"not null;default:false;index"`
+	Flag        string    `gorm:"type:text"`
+	Cheating    bool      `gorm:"not null;default:false"`
+}
+
+type ChallengeMaintainer struct {
+	UserID      uint `gorm:"primaryKey"`
+	ChallengeID uint `gorm:"primaryKey"`
 }
 
 type ChallengeAttempt struct {
@@ -158,27 +158,10 @@ func CreateChallengeEntry(challenge *Challenge) error {
 func QueryAllChallenges() ([]Challenge, error) {
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Preload("Ports").Preload("Tags").Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	return challenges, tx.Error
-}
-
-func QueryAllChallengesMetadata() ([]Challenge, error) {
-	var challenges []Challenge
-
-	DBMux.Lock()
-	defer DBMux.Unlock()
-
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty").
-		Preload("Tags").
-		Find(&challenges)
 
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -190,12 +173,16 @@ func QueryAllChallengesMetadata() ([]Challenge, error) {
 // Queries all the challenges entries where the column represented by key
 // have the value in value.
 func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
-	queryKey := fmt.Sprintf("%s = ?", key)
+	column, err := validatedQueryColumn(key, "id", "name", "status", "container_id")
+	if err != nil {
+		return nil, err
+	}
+	queryKey := fmt.Sprintf("%s = ?", column)
 
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Preload("Tags").Preload("Ports").Where(queryKey, value).Find(&challenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -209,30 +196,30 @@ func QueryChallengeEntries(key string, value string) ([]Challenge, error) {
 	return challenges, nil
 }
 
-// QueryChallengeEntriesMetadata returns only selected columns: Name, ID, Tags, CreatedAt, Points, Difficulty
-func QueryChallengeEntriesMetadata(key string, value string) ([]Challenge, error) {
-	queryKey := fmt.Sprintf("%s = ?", key)
+var ErrChallengeFilter = errors.New("unknown challenge filter")
 
+func QueryChallengeEntriesMetadata(filter, value string) ([]Challenge, error) {
+	switch filter {
+	case "", "name", "author", "score", "tag":
+	default:
+		return nil, ErrChallengeFilter
+	}
+	DBMux.RLock()
+	defer DBMux.RUnlock()
+	query := Db.Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status", "pre_reqs").Preload("Tags")
+	switch filter {
+	case "name":
+		query = query.Where("name = ?", value)
+	case "score":
+		query = query.Where("points = ?", value)
+	case "author":
+		query = query.Where("author_id IN (?)", Db.Model(&User{}).Select("id").Where("username = ?", value))
+	case "tag":
+		query = query.Where("id IN (?)", Db.Table("tag_challenges").Select("challenge_id").Joins("JOIN tags ON tags.id = tag_challenges.tag_id").Where("tags.tag_name = ? AND tags.deleted_at IS NULL", value))
+	}
 	var challenges []Challenge
-
-	DBMux.Lock()
-	defer DBMux.Unlock()
-
-	// Only select the required columns, but preload Tags for tag names
-	tx := Db.Select("id", "name", "created_at", "points", "difficulty").
-		Preload("Tags").
-		Where(queryKey, value).
-		Find(&challenges)
-
-	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-
-	if tx.Error != nil {
-		return challenges, tx.Error
-	}
-
-	return challenges, nil
+	err := query.Find(&challenges).Error
+	return challenges, err
 }
 
 // Queries all the challenges entries where the column matches
@@ -240,8 +227,8 @@ func QueryChallengeEntriesMap(whereMap map[string]interface{}) ([]Challenge, err
 
 	var challenges []Challenge
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Where(whereMap).Find(&challenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -258,16 +245,27 @@ func QueryChallengeEntriesMap(whereMap map[string]interface{}) ([]Challenge, err
 // Using the column value in key and value in value get the first
 // result of the query.
 func QueryFirstChallengeEntry(key string, value string) (Challenge, error) {
-	challenges, err := QueryChallengeEntries(key, value)
+	challenge, found, err := FindFirstChallengeEntry(key, value)
 	if err != nil {
 		return Challenge{}, err
 	}
+	if !found {
+		return Challenge{}, gorm.ErrRecordNotFound
+	}
+	return challenge, nil
+}
 
-	if len(challenges) == 0 {
-		return Challenge{}, nil
+func FindFirstChallengeEntry(key string, value string) (Challenge, bool, error) {
+	challenges, err := QueryChallengeEntries(key, value)
+	if err != nil {
+		return Challenge{}, false, err
 	}
 
-	return challenges[0], nil
+	if len(challenges) == 0 {
+		return Challenge{}, false, nil
+	}
+
+	return challenges[0], true, nil
 }
 
 // Check Pre Reqs Status
@@ -332,7 +330,7 @@ func UpdateUserChallengeTries(userID uint, challengeID uint) error {
 	}
 
 	updates := map[string]interface{}{
-		"tries":      userChallenges.Tries + 1,
+		"tries": userChallenges.Tries + 1,
 	}
 
 	tx := Db.Model(&UserChallenges{}).Where("user_id = ? AND challenge_id = ?", userID, challengeID).Updates(updates)
@@ -380,10 +378,10 @@ func BatchUpdateChallenge(whereMap map[string]interface{}, chall Challenge) erro
 func GetRelatedTags(challenge *Challenge) ([]Tag, error) {
 	var tags []Tag
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
-	if err := Db.Model(challenge).Association("Tags").Error; err != nil {
+	if err := Db.Model(challenge).Association("Tags").Find(&tags); err != nil {
 		return tags, err
 	}
 
@@ -394,8 +392,8 @@ func GetRelatedTags(challenge *Challenge) ([]Tag, error) {
 func GetRelatedUsers(challenge *Challenge) ([]User, error) {
 	var users []User
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	// Query users who have solved this challenge by checking the user_challenges table
 	if err := Db.Joins("JOIN user_challenges ON users.id = user_challenges.user_id").
@@ -416,8 +414,8 @@ func GetChallengeSolveInfo(challengeID uint, userID uint) (uint16, bool, error) 
 	}
 	var res result
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Raw(`
 		SELECT 
@@ -462,8 +460,8 @@ func DeleteChallengeEntry(challenge *Challenge) error {
 func QueryAllSubmissions() ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Find(&userChallenges)
 
@@ -477,8 +475,8 @@ func QueryAllSubmissions() ([]UserChallenges, error) {
 func QuerySubmissionsWithPagination(limit, offset int) ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Table("user_challenges").
 		Select("user_challenges.*").
@@ -500,8 +498,8 @@ func QuerySubmissionsWithPagination(limit, offset int) ([]UserChallenges, error)
 func QuerySubmissions(whereMap map[string]interface{}) ([]UserChallenges, error) {
 	var userChallenges []UserChallenges
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	tx := Db.Where(whereMap).Find(&userChallenges)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
@@ -525,93 +523,30 @@ func SaveFlagSubmission(user_challenges *UserChallenges) error {
 		return fmt.Errorf("error while saving record: %s", tx.Error)
 	}
 
-	if err := tx.FirstOrCreate(user_challenges, *user_challenges).Error; err != nil {
+	// Check if a row already exists for this user+challenge pair (created by UpdateUserChallengeTries)
+	var existing UserChallenges
+	err := tx.Where("user_id = ? AND challenge_id = ?", user_challenges.UserID, user_challenges.ChallengeID).First(&existing).Error
+	if err == nil {
+		// Row exists: update it to mark as solved with the current timestamp
+		if updateErr := tx.Model(&existing).Updates(map[string]interface{}{
+			"solved":     user_challenges.Solved,
+			"created_at": user_challenges.CreatedAt,
+		}).Error; updateErr != nil {
+			tx.Rollback()
+			return updateErr
+		}
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
+		// No existing row: create a new one
+		if createErr := tx.Create(user_challenges).Error; createErr != nil {
+			tx.Rollback()
+			return createErr
+		}
+	} else {
 		tx.Rollback()
 		return err
 	}
+
 	return tx.Commit().Error
-}
-
-// hook after update of challenge
-func (challenge *Challenge) AfterUpdate(tx *gorm.DB) error {
-	iFace, _ := tx.InstanceGet("gorm:update_attrs")
-	if iFace == nil {
-		return nil
-	}
-	updatedAttr := iFace.(map[string]interface{})
-	if _, ok := updatedAttr["container_id"]; ok {
-		var users []*User
-		Db.Model(challenge).Association("Users")
-		go updateScripts(users)
-	}
-	return nil
-}
-
-// hook after create of challenge
-func (challenge *Challenge) AfterCreate(tx *gorm.DB) error {
-	var users []*User
-	Db.Model(challenge).Association("Users")
-	go updateScripts(users)
-
-	return nil
-}
-
-// hook after deleting the challenge
-func (challenge *Challenge) AfterDelete(tx *gorm.DB) error {
-	var users []*User
-	Db.Model(challenge).Association("Users")
-	go updateScripts(users)
-	return nil
-}
-
-type ScriptFile struct {
-	User       string
-	Challenges map[string]string
-}
-
-// updates users' script
-func updateScripts(users []*User) {
-	for _, user := range users {
-		go updateScript(user)
-	}
-}
-
-// updates user script
-func updateScript(user *User) error {
-
-	time.Sleep(3 * time.Second)
-
-	SHA256 := sha256.New()
-	SHA256.Write([]byte(user.Email))
-	scriptPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_SCRIPTS_DIR, fmt.Sprintf("%x", SHA256.Sum(nil)))
-	challs, err := GetRelatedChallenges(user)
-	if err != nil {
-		return fmt.Errorf("error while getting related challenges : %v", err)
-	}
-
-	mapOfChall := make(map[string]string)
-
-	for _, chall := range challs {
-		mapOfChall[chall.Name] = chall.ContainerId
-	}
-
-	data := ScriptFile{
-		User:       user.Name,
-		Challenges: mapOfChall,
-	}
-
-	var script bytes.Buffer
-	scriptTemplate, err := template.New("script").Parse(tools.SSH_LOGIN_SCRIPT_TEMPLATE)
-	if err != nil {
-		return fmt.Errorf("error while parsing script template :: %s", err)
-	}
-
-	err = scriptTemplate.Execute(&script, data)
-	if err != nil {
-		return fmt.Errorf("error while executing script template :: %s", err)
-	}
-
-	return ioutil.WriteFile(scriptPath, script.Bytes(), 0755)
 }
 
 // Create a new entry in the DynamicFlag table
@@ -638,15 +573,31 @@ func CreateDynamicFlagEntry(dynamicFlag *DynamicFlag) error {
 func QueryDynamicFlagEntries(whereMap map[string]interface{}) ([]DynamicFlag, error) {
 	var dynamicFlags []DynamicFlag
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
+	whereMap = normalizeDynamicFlagWhereMap(whereMap)
 	tx := Db.Where(whereMap).Find(&dynamicFlags)
 	if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
 		return []DynamicFlag{}, nil
 	}
 
 	return dynamicFlags, tx.Error
+}
+
+func normalizeDynamicFlagWhereMap(whereMap map[string]interface{}) map[string]interface{} {
+	normalized := make(map[string]interface{}, len(whereMap))
+	for key, value := range whereMap {
+		switch key {
+		case "Name":
+			normalized["name"] = value
+		case "Flag":
+			normalized["flag"] = value
+		default:
+			normalized[key] = value
+		}
+	}
+	return normalized
 }
 
 func DeleteDynamicFlagsByChallengeName(name string) error {
@@ -711,8 +662,8 @@ func DeleteAllUserChallenges(challengeID uint) error {
 func QueryChallAttempts(chall_id uint64) ([]ChallengeAttempt, error) {
 	var attempts []ChallengeAttempt
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Table("user_challenges").
 		Select("user_challenges.id as id, user_challenges.user_id as user_id, users.username as username, user_challenges.created_at as solved_at, user_challenges.flag as flag, user_challenges.solved as correct, user_challenges.cheating as cheating").
@@ -732,8 +683,8 @@ func QueryChallAttempts(chall_id uint64) ([]ChallengeAttempt, error) {
 func QueryUserAttempts(user_id uint) ([]ChallengeAttempt, error) {
 	var attempts []ChallengeAttempt
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	err := Db.Table("user_challenges").
 		Select("user_challenges.id as id, user_challenges.user_id as user_id, user_challenges.challenge_id as challenge_id, user_challenges.created_at as solved_at, user_challenges.flag as flag, user_challenges.solved as correct, user_challenges.cheating as cheating").
@@ -750,24 +701,16 @@ func QueryUserAttempts(user_id uint) ([]ChallengeAttempt, error) {
 
 // timeElapsed returns the aggregation bucket for the given duration
 func timeElapsed() TimeAggBucket {
-	startStr := config.Cfg.CompetitionInfo.StartingTime
-	// The format is "16:31:23 UTC: +05:30, 03 February 2025, Monday"
-	// We'll parse only the part up to the date, ignoring the weekday
-	// e.g. "16:31:23 UTC: +05:30, 03 February 2025"
-	parts := strings.Split(startStr, ",")
-	if len(parts) < 2 {
-		log.Errorf("invalid StartingTime format: %s", startStr)
+	if config.Cfg == nil {
+		log.Error("cannot aggregate scores before config initialization")
 		return Between1MonthAnd1Year
 	}
-	startTimePart := strings.TrimSpace(parts[0])
-	startDatePart := strings.TrimSpace(parts[1])
-	startParseStr := startTimePart + ", " + startDatePart
-	start, err := dateparse.ParseLocal(startParseStr)
+	start, _, err := config.Cfg.CompetitionInfo.ParseWindow()
 	if err != nil {
-		log.Errorf("failed to parse StartingTime: %v", err)
+		log.Errorf("parse competition window for score aggregation: %v", err)
 		return Between1MonthAnd1Year
 	}
-	end := time.Now()
+	end := time.Now().In(start.Location())
 	diff := end.Sub(start)
 	minutes := diff.Minutes()
 	hours := diff.Hours()
@@ -862,26 +805,47 @@ func QueryTimeSeriesForTopUsers(topUserId []uint) []UserLeaderboardResp {
 		return results
 	}
 
-	DBMux.Lock()
-	defer DBMux.Unlock()
+	DBMux.RLock()
+	defer DBMux.RUnlock()
 
 	type userChallengeRow struct {
 		UserID    uint
 		Username  string
 		CreatedAt time.Time
 		Points    uint
+		IsHint    bool
 	}
 	var allRows []userChallengeRow
 
 	if err := Db.Table("user_challenges").
-		Select("user_challenges.user_id, users.username, user_challenges.created_at, challenges.points").
+		Select("DISTINCT ON (user_challenges.user_id, user_challenges.challenge_id) user_challenges.user_id, users.username, user_challenges.created_at, challenges.points, false AS is_hint").
 		Joins("JOIN challenges ON user_challenges.challenge_id = challenges.id").
 		Joins("JOIN users ON user_challenges.user_id = users.id").
 		Where("user_challenges.user_id IN ? AND user_challenges.solved = ?", topUserId, true).
-		Order("user_challenges.user_id ASC, user_challenges.created_at ASC").
+		Order("user_challenges.user_id, user_challenges.challenge_id, user_challenges.created_at ASC").
 		Scan(&allRows).Error; err != nil {
 		return results
 	}
+
+	var hintRows []userChallengeRow
+	if err := Db.Table("user_hints").
+		Select("user_hints.user_id, users.username, COALESCE(user_hints.created_at, NOW()) AS created_at, hints.points, true AS is_hint").
+		Joins("JOIN hints ON user_hints.hint_id = hints.hint_id").
+		Joins("JOIN users ON user_hints.user_id = users.id").
+		Where("user_hints.user_id IN ?", topUserId).
+		Scan(&hintRows).Error; err != nil {
+		return results
+	}
+
+	allRows = append(allRows, hintRows...)
+
+	// Re-sort by user_id then created_at for proper cumulative score calculation
+	sort.Slice(allRows, func(i, j int) bool {
+		if allRows[i].UserID != allRows[j].UserID {
+			return allRows[i].UserID < allRows[j].UserID
+		}
+		return allRows[i].CreatedAt.Before(allRows[j].CreatedAt)
+	})
 
 	userRows := make(map[uint][]userChallengeRow)
 	userMap := make(map[uint]string)
@@ -900,7 +864,16 @@ func QueryTimeSeriesForTopUsers(topUserId []uint) []UserLeaderboardResp {
 		var timeSeriesRaw []TimeSeries
 		var cumulativeScore uint = 0
 		for _, r := range rows {
-			cumulativeScore += r.Points
+			if r.IsHint {
+				if cumulativeScore < r.Points {
+					cumulativeScore = 0
+				} else {
+					cumulativeScore -= r.Points
+				}
+			} else {
+				cumulativeScore += r.Points
+			}
+
 			timeSeriesRaw = append(timeSeriesRaw, TimeSeries{
 				Timestamp: r.CreatedAt,
 				Score:     cumulativeScore,
@@ -920,7 +893,7 @@ func QueryTimeSeriesForTopUsers(topUserId []uint) []UserLeaderboardResp {
 		results = append(results, UserLeaderboardResp{
 			Id:             userId,
 			Username:       username,
-			Score:          cumulativeScore,
+			Score:          uint(cumulativeScore),
 			Rank:           rank,
 			TimeSeriesdata: timeSeries,
 		})
