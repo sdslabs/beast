@@ -100,6 +100,10 @@ func Init() error {
 		return fmt.Errorf("configure user hint relation: %w", err)
 	}
 
+	if err := migrateLegacyData(Db); err != nil {
+		return fmt.Errorf("upgrade legacy database: %w", err)
+	}
+
 	// UserHint must be explicitly migrated since GORM's AutoMigrate on User only handles
 	// the users table, not custom join table structs. Without this, the created_at and
 	// challenge_id columns on user_hints won't be added to existing databases.

@@ -9,7 +9,7 @@ import (
 type Notification struct {
 	gorm.Model
 
-	Title       string `gorm:"not null;unique"`
+	Title       string `gorm:"not null"`
 	Description string `gorm:"not null"`
 }
 
