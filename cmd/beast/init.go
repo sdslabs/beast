@@ -75,7 +75,7 @@ func beastRedisACLRules(password string, db uint32) []string {
 		"+get", "+set", "+del", "+expire", "+ttl", "+scan", "+exists",
 		"+incr", "+pexpire",
 		"+sadd", "+srem", "+smembers", "+sismember",
-		"+lpush", "+rpop", "+llen",
+		"+lpush", "+rpop", "+llen", "+lrange",
 		"+eval", "+multi", "+exec", "+discard", "+watch", "+unwatch",
 		"+psubscribe", "+punsubscribe",
 		"+config|get", "+config|set",
