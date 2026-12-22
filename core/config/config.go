@@ -267,13 +267,13 @@ func (config *BeastConfig) ValidateConfig() error {
 		}
 
 		server.Name = name
-		config.AvailableServers[name] = server
 		if server.Active {
 			err := server.ValidateServerConfig()
 			if err != nil {
 				return fmt.Errorf("validate server %q: %w", name, err)
 			}
 		}
+		config.AvailableServers[name] = server
 	}
 
 	if config.BeastStaticUrl != "" {
@@ -291,7 +291,8 @@ func (config *BeastConfig) ValidateConfig() error {
 		return fmt.Errorf("jwt_secret must contain at least 32 bytes")
 	}
 
-	for _, gitRemote := range config.GitRemotes {
+	for index := range config.GitRemotes {
+		gitRemote := &config.GitRemotes[index]
 		if gitRemote.Active {
 			err := gitRemote.ValidateGitConfig()
 			if err != nil {
