@@ -80,7 +80,12 @@ func parseChallengeUpdate(c *gin.Context, challenge database.Challenge) (map[str
 		if err != nil {
 			return nil, nil, nil, errors.New("points must be an unsigned 32-bit integer")
 		}
-		if challenge.MaxPoints > 0 && uint(points) > challenge.MaxPoints || uint(points) < challenge.MinPoints {
+		if challenge.MinPoints == challenge.MaxPoints {
+			// Fixed scoring has no independent bounds. Move all three together
+			// in UpdateChallengeConfiguration's transaction.
+			updates["min_points"] = uint(points)
+			updates["max_points"] = uint(points)
+		} else if challenge.MaxPoints > 0 && uint(points) > challenge.MaxPoints || uint(points) < challenge.MinPoints {
 			return nil, nil, nil, errors.New("points are outside the configured scoring range")
 		}
 		updates["points"] = uint(points)

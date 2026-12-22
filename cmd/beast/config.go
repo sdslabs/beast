@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -151,6 +152,7 @@ func promptCacheConnectionDetails(configuration *config.BeastConfig) error {
 
 	configuration.RedisConf.Port = strconv.FormatInt(utils.PromptInt64("Enter Redis Port", 6379), 10)
 	configuration.RedisConf.TLS = utils.PromptBinary("Use TLS for Redis?")
+	promptRedisExternalTransport(&configuration.RedisConf, utils.PromptSelection)
 	if configuration.RedisConf.TLS {
 		configuration.RedisConf.CAFile = utils.PromptString("Redis CA certificate path (empty uses system roots)")
 		configuration.RedisConf.ServerName = utils.PromptString("Redis TLS server name (empty uses host)")
@@ -159,6 +161,38 @@ func promptCacheConnectionDetails(configuration *config.BeastConfig) error {
 	log.Infoln("Setting Redis DB to 0...")
 	configuration.RedisConf.Db = 0
 	return nil
+}
+
+func promptRedisExternalTransport(configuration *config.RedisConfig, selectOption func(string, []string) string) {
+	configuration.ExternallySecuredTransport = false
+	isLoopback := configuration.Host == "localhost"
+	if ip := net.ParseIP(configuration.Host); ip != nil {
+		isLoopback = ip.IsLoopback()
+	}
+	if isLoopback || configuration.TLS {
+		return
+	}
+
+	configuration.ExternallySecuredTransport = selectOption(
+		"WARNING: Redis application-level TLS is off. You must ensure the entire route is encrypted and the intended peer is authenticated externally. Enable externally secured transport exception? (default: no)",
+		[]string{"no", "yes"},
+	) == "yes"
+}
+
+func promptPostgresExternalTransport(configuration *config.PsqlConfig, selectOption func(string, []string) string) {
+	configuration.ExternallySecuredTransport = false
+	isLoopback := configuration.Host == "localhost"
+	if ip := net.ParseIP(configuration.Host); ip != nil {
+		isLoopback = ip.IsLoopback()
+	}
+	if isLoopback || configuration.SslMode == "verify-full" {
+		return
+	}
+
+	configuration.ExternallySecuredTransport = selectOption(
+		"WARNING: PostgreSQL peer certificate is not fully verified. You must ensure the entire route is encrypted and the intended peer is authenticated. Enable externally secured transport exception? (default: no)",
+		[]string{"no", "yes"},
+	) == "yes"
 }
 
 func promptDatabaseConnectionDetails(configuration *config.BeastConfig) error {
@@ -198,6 +232,7 @@ func promptDatabaseConnectionDetails(configuration *config.BeastConfig) error {
 	if configuration.PsqlConf.SslMode == "verify-ca" || configuration.PsqlConf.SslMode == "verify-full" {
 		configuration.PsqlConf.SSLRootCert = utils.PromptString("Postgres root CA certificate path")
 	}
+	promptPostgresExternalTransport(&configuration.PsqlConf, utils.PromptSelection)
 	return nil
 }
 

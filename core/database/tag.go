@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	_ "github.com/jinzhu/gorm/dialects/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -46,29 +45,6 @@ func QueryRelatedChallenges(tag *Tag) ([]Challenge, error) {
 	}
 
 	if err := Db.Preload("Tags").Preload("Ports").Model(&tagName).Association("Challenges").Find(&challenges); err != nil {
-		return challenges, err
-	}
-
-	return challenges, nil
-}
-
-// Query Related Challenges Metadata
-func QueryRelatedChallengesMetadata(tag *Tag) ([]Challenge, error) {
-	var challenges []Challenge
-	var tagName Tag
-
-	DBMux.RLock()
-	defer DBMux.RUnlock()
-
-	if err := Db.Where(&Tag{TagName: tag.TagName}).First(&tagName).Error; err != nil {
-		return nil, err
-	}
-
-	if err := Db.Model(&tagName).
-		Select("id", "name", "created_at", "points", "difficulty", "instanced", "instance_expiration", "status").
-		Preload("Tags").
-		Association("Challenges").
-		Find(&challenges); err != nil {
 		return challenges, err
 	}
 

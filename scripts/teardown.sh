@@ -10,6 +10,65 @@ case "${1:-}" in
 esac
 
 beast_dir=${BEAST_HOME:-"${HOME}/.beast"}
+
+# Resolve aliases, including symlink ancestors of missing paths, without relying
+# on GNU-only realpath flags. Process .. AFTER symlinks and bound symlink loops.
+canonical_path() {
+  local pending=$1 resolved= component target links=0
+  [[ "${pending}" == /* ]] || pending="${PWD}/${pending}"
+  while [[ -n "${pending}" ]]; do
+    component=${pending%%/*}
+    if [[ "${pending}" == */* ]]; then
+      pending=${pending#*/}
+    else
+      pending=
+    fi
+    case "${component}" in
+      ''|.) continue ;;
+      ..) resolved=${resolved%/*}; continue ;;
+    esac
+    if [[ -L "${resolved}/${component}" ]]; then
+      links=$((links + 1))
+      [[ ${links} -le 40 ]] || return 1
+      target=$(readlink -- "${resolved}/${component}") || return 1
+      if [[ "${target}" == /* ]]; then resolved=; fi
+      pending="${target}${pending:+/${pending}}"
+    else
+      resolved="${resolved}/${component}"
+      if [[ -e "${resolved}" && ! -d "${resolved}" && -n "${pending}" ]]; then
+        return 1
+      fi
+    fi
+  done
+  printf '%s\n' "${resolved:-/}"
+}
+
+# Validate BEFORE opening a lock, signalling a process, or removing data.
+if [[ -z "${HOME:-}" ]] || ! home_dir=$(canonical_path "${HOME}") ||
+   ! beast_dir=$(canonical_path "${beast_dir}"); then
+  echo "unable to resolve Beast data path safely" >&2
+  exit 1
+fi
+case "${beast_dir}" in
+  /|/bin|/sbin|/etc|/usr|/var|/tmp|/opt|/home|/root|/Users|/System|/Library|/Applications)
+    echo "refusing unsafe Beast data path: ${beast_dir}" >&2
+    exit 1 ;;
+esac
+if [[ "${home_dir}" == "${beast_dir}" || "${home_dir}" == "${beast_dir}/"* ]]; then
+  echo "refusing Beast data path containing home: ${beast_dir}" >&2
+  exit 1
+fi
+# Compare canonical system paths too (for example /var -> /private/var).
+for system_dir in /bin /sbin /etc /usr /var /tmp /opt /home /root /Users /System /Library /Applications; do
+  if ! canonical_system_dir=$(canonical_path "${system_dir}"); then
+    echo "unable to resolve system path safely: ${system_dir}" >&2
+    exit 1
+  fi
+  if [[ "${beast_dir}" == "${canonical_system_dir}" || "${canonical_system_dir}" == "${beast_dir}/"* ]]; then
+    echo "refusing unsafe Beast data path: ${beast_dir}" >&2
+    exit 1
+  fi
+done
 lock_file="${beast_dir}/controller.lock"
 
 if [[ -f "${lock_file}" ]]; then
@@ -50,10 +109,6 @@ if [[ -f "${lock_file}" ]]; then
 fi
 
 if [[ "${purge_data}" == true ]]; then
-  if [[ -z "${beast_dir}" || "${beast_dir}" == / || "${beast_dir}" == "${HOME}" ]]; then
-    echo "refusing unsafe Beast data path: ${beast_dir}" >&2
-    exit 1
-  fi
   rm -rf -- "${beast_dir}"
   echo "Removed Beast local data at ${beast_dir}. External PostgreSQL and Redis data were not removed."
 else

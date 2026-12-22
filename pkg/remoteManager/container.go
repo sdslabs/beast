@@ -225,14 +225,10 @@ func DeployContainerFromComposeRemote(challengeName string, projectName string, 
 		environment[variable] = strconv.FormatUint(uint64(port), 10)
 	}
 	log.Debugf("Deploying challenge %s using docker compose remotely with project %s and file %s", challengeName, projectName, composeFileName)
-	upOutput, err := RunArgsWithEnvOnServer(server, environment, "docker", "compose", "-f", composeFile, "-p", projectName, "up", "-d")
+	upOutput, err := RunArgsWithEnvOnServer(server, environment, "docker", "compose", "-f", composeFile, "-p", projectName, "up", "--wait", "--wait-timeout", "90")
 	if err != nil {
 		log.Errorf("docker compose up failed for challenge %s. Output:\n%s", challengeName, upOutput)
 		return "", cleanupFailedComposeDeploymentRemote(projectName, server, fmt.Errorf("run docker compose up on remote: %w", err))
-	}
-
-	if err := validateAllComposeServicesRunningRemote(projectName, challengeName, server); err != nil {
-		return "", cleanupFailedComposeDeploymentRemote(projectName, server, err)
 	}
 
 	primaryContainerId, err := getPrimaryComposeContainerIdRemote(projectName, server)
@@ -242,63 +238,6 @@ func DeployContainerFromComposeRemote(challengeName string, projectName string, 
 
 	log.Debugf("Verified challenge %s services are running on remote. Primary container: %s", challengeName, primaryContainerId)
 	return primaryContainerId, nil
-}
-
-func validateAllComposeServicesRunningRemote(projectName, challengeName string, server config.AvailableServer) error {
-	log.Debugf("Verifying docker compose services for challenge %s", challengeName)
-	psOutput, err := RunArgsOnServer(server, "docker", "compose", "-p", projectName, "ps", "--format", "json")
-	if err != nil {
-		log.Errorf("docker compose ps failed for challenge %s. Output:\n%s", challengeName, psOutput)
-		return fmt.Errorf("error while verifying docker compose services on remote: %v", err)
-	}
-
-	output := strings.TrimSpace(psOutput)
-	if output == "" {
-		return fmt.Errorf("no services found after compose up for challenge %s", challengeName)
-	}
-
-	type ComposeService struct {
-		ID      string `json:"ID"`
-		Name    string `json:"Name"`
-		Service string `json:"Service"`
-		State   string `json:"State"`
-		Status  string `json:"Status"`
-	}
-
-	var services []ComposeService
-	var notRunningServices []string
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		var service ComposeService
-		if err := json.Unmarshal([]byte(line), &service); err != nil {
-			log.Warnf("Failed to parse compose service JSON on remote: %v. Line: %s", err, line)
-			continue
-		}
-
-		services = append(services, service)
-
-		if service.State != "running" && !strings.HasPrefix(service.Status, "Up") {
-			notRunningServices = append(notRunningServices, service.Service)
-			log.Warnf("Remote service %s is not running. State: %s, Status: %s", service.Service, service.State, service.Status)
-		} else {
-			log.Debugf("Remote service %s (name: %s) is running with status: %s", service.Service, service.Name, service.Status)
-		}
-	}
-
-	if len(services) == 0 {
-		return fmt.Errorf("no services detected for challenge %s on remote", challengeName)
-	}
-
-	if len(notRunningServices) > 0 {
-		return fmt.Errorf("services not running for challenge %s on remote: %v", challengeName, notRunningServices)
-	}
-
-	log.Debugf("Verified all %d services are running for challenge %s on remote", len(services), challengeName)
-	return nil
 }
 
 // gets the first container ID from a compose project on remote

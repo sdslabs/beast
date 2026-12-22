@@ -23,7 +23,7 @@ func TestTarUsesRelativeEntryNames(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(contextDir, "file.txt"), []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Tar(contextDir, Gzip, destinationDir, nil, nil); err != nil {
+	if err := Tar(contextDir, destinationDir, nil); err != nil {
 		t.Fatal(err)
 	}
 	file, err := os.Open(filepath.Join(destinationDir, "challenge.tar.gz"))
@@ -68,7 +68,7 @@ func TestTarRejectsSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := Tar(contextDir, Gzip, destinationDir, nil, nil)
+	err := Tar(contextDir, destinationDir, nil)
 	if err == nil || !strings.Contains(err.Error(), "unsupported file type") {
 		t.Fatalf("expected unsupported file error, got %v", err)
 	}
@@ -77,25 +77,35 @@ func TestTarRejectsSymlinks(t *testing.T) {
 	}
 }
 
-func TestTarFailsWhenAdditionalContextIsMissing(t *testing.T) {
-	parent := t.TempDir()
-	contextDir := filepath.Join(parent, "challenge")
-	destinationDir := filepath.Join(parent, "staging")
-	if err := os.Mkdir(contextDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(destinationDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-
-	err := Tar(contextDir, Gzip, destinationDir, map[string]string{
-		"Dockerfile": filepath.Join(parent, "missing"),
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "invalid additional archive file") {
-		t.Fatalf("expected missing additional file error, got %v", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(destinationDir, "challenge.tar.gz")); !os.IsNotExist(statErr) {
-		t.Fatalf("partial archive was not removed: %v", statErr)
+func TestExtractTarGzipRestoresTraversableRoot(t *testing.T) {
+	for _, mode := range []os.FileMode{0700, 0777 | os.ModeSetuid | os.ModeSetgid} {
+		t.Run(mode.String(), func(t *testing.T) {
+			parent := t.TempDir()
+			source := filepath.Join(parent, "project")
+			if err := os.Mkdir(source, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(source, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "bind.txt"), []byte("public"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := Tar(source, parent, nil); err != nil {
+				t.Fatal(err)
+			}
+			destination := filepath.Join(parent, "extracted")
+			if err := ExtractTarGzip(filepath.Join(parent, "project.tar.gz"), destination); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode() != os.ModeDir|0755 {
+				t.Fatalf("unsafe or inaccessible root mode: %v", info.Mode())
+			}
+		})
 	}
 }
 

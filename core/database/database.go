@@ -100,24 +100,16 @@ func Init() error {
 		return fmt.Errorf("configure user hint relation: %w", err)
 	}
 
+	if err := migrateLegacyData(Db); err != nil {
+		return fmt.Errorf("upgrade legacy database: %w", err)
+	}
+
 	// UserHint must be explicitly migrated since GORM's AutoMigrate on User only handles
 	// the users table, not custom join table structs. Without this, the created_at and
 	// challenge_id columns on user_hints won't be added to existing databases.
 	err := Db.AutoMigrate(&Challenge{}, &Transaction{}, &Port{}, &User{}, &UserChallenges{}, &ChallengeMaintainer{}, &Tag{}, &Notification{}, &Hint{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}, &OTP{}, &UserHint{})
 	if err != nil {
 		return fmt.Errorf("migrate database: %w", err)
-	}
-	if err := MigrateSubmissionGuards(); err != nil {
-		return fmt.Errorf("migrate submission guards: %w", err)
-	}
-	if err := MigratePortUniqueness(); err != nil {
-		return fmt.Errorf("migrate port uniqueness: %w", err)
-	}
-	if err := MigrateChallengeIdentifiers(); err != nil {
-		return fmt.Errorf("migrate challenge identifiers: %w", err)
-	}
-	if err := ClearLegacyOTPSecrets(); err != nil {
-		return fmt.Errorf("clear legacy OTP secrets: %w", err)
 	}
 
 	users, err := QueryUserEntries("email", core.DEFAULT_USER_EMAIL)

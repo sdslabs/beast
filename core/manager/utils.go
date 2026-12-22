@@ -2,17 +2,14 @@ package manager
 
 import (
 	"archive/zip"
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"text/template"
 
-	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
 
@@ -20,38 +17,17 @@ import (
 	cfg "github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	coreUtils "github.com/sdslabs/beastv4/core/utils"
-	tools "github.com/sdslabs/beastv4/templates"
 	"github.com/sdslabs/beastv4/utils"
 
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
 	maxChallengeArchiveFiles = 4096
 	maxChallengeArchiveBytes = 512 << 20
 )
-
-type BeastBareDockerfile struct {
-	DockerBaseImage      string
-	Ports                string
-	AptDeps              string
-	SetupScripts         []string
-	Executables          []string
-	RunCmd               string
-	EnvironmentVariables map[string]string
-	MountVolume          string
-	XinetdService        bool
-	XinetdConf           string
-	RunRoot              bool
-	Entrypoint           string
-	SetupCommand         string
-}
-
-type BeastXinetdConf struct {
-	Port        string
-	ServicePath string
-	ServiceName string
-}
 
 type ChallengePreview struct {
 	Name            string
@@ -149,280 +125,25 @@ func getContextDirPath(dirPath string) (string, error) {
 	return absContextDir, nil
 }
 
-func emptyFunction(config *BeastBareDockerfile) {
-
-}
-
-func getCommandAndModifierForWebChall(language, framework, webRoot, port string) (string, func(*BeastBareDockerfile)) {
-	commands := make([]string, 0)
-	commands = append(commands, fmt.Sprintf("cd %s", filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)))
-
-	modifier := emptyFunction
-
-	switch language {
-	case "php":
-		switch framework {
-		case "apache":
-			modifier = func(config *BeastBareDockerfile) {
-				if _, ok := config.EnvironmentVariables["APACHE_DOCUMENT_ROOT"]; !ok {
-					config.EnvironmentVariables["APACHE_DOCUMENT_ROOT"] = filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)
-				}
-				setupCommands := make([]string, 0)
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -ri -e 's!80!%v!g' /etc/apache2/ports.conf", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -ri -e 's!80!%v!g' /etc/apache2/sites-enabled/000-default.conf", port))
-				setupCommands = append(setupCommands, "sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/sites-enabled/000-default.conf /etc/apache2/sites-available/*.conf")
-				setupCommands = append(setupCommands, "sed -ri -e 's!/var/www/!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/apache2.conf /etc/apache2/conf-available/*.conf")
-				config.SetupCommand = strings.Join(setupCommands, " && ")
-				config.RunRoot = true
-			}
-			commands = append(commands, "docker-php-entrypoint apache2-foreground")
-		case "nginx":
-			modifier = func(config *BeastBareDockerfile) {
-				setupCommands := make([]string, 0)
-				setupCommands = append(setupCommands, "cp /usr/local/etc/php/php.ini-production /usr/local/etc/php/php.ini")
-				setupCommands = append(setupCommands, "sed -i -e 's!listen = 9000!listen = /var/run/php-fpm.sock!g' /usr/local/etc/php-fpm.d/zz-docker.conf")
-				setupCommands = append(setupCommands, "echo 'listen.mode = 0666' >> /usr/local/etc/php-fpm.d/zz-docker.conf")
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!listen 80 default_server;!listen %v;!g' /etc/nginx/sites-available/default", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!listen [::]:80 default_server;!listen [::]:%v;!g' /etc/nginx/sites-available/default", port))
-				setupCommands = append(setupCommands, fmt.Sprintf("sed -i -e 's!root /var/www/html;!root %v;!g' /etc/nginx/sites-available/default", filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, webRoot)))
-				setupCommands = append(setupCommands, "sed -i -e 's!index index.html!index index.php index.html!g' /etc/nginx/sites-available/default")
-				setupCommands = append(setupCommands, `sed -i -e 's!#location ~ \\\\\\.php$ {!location ~ \\\\\\.php$ {include snippets/fastcgi-php.conf;fastcgi_pass unix:/var/run/php-fpm.sock;}!g' /etc/nginx/sites-available/default`)
-
-				config.SetupCommand = strings.Join(setupCommands, " && ")
-				config.AptDeps = config.AptDeps + " nginx"
-				config.RunRoot = true
-			}
-			commands = append(commands, "php-fpm -D")
-			commands = append(commands, "/etc/init.d/nginx start")
-			commands = append(commands, "exec tail -f /var/log/nginx/*")
-
-		default:
-			commands = append(commands, fmt.Sprintf("php -S 0.0.0.0:%v", port))
-		}
-	case "node":
-		commands = append(commands, "npm install")
-		commands = append(commands, fmt.Sprintf("node server.js %v", port))
-	case "python":
-		switch framework {
-		case "django":
-			commands = append(commands, fmt.Sprintf("python manage.py runserver 0.0.0.0:%v", port))
-		case "flask":
-			commands = append(commands, fmt.Sprintf("flask run --host=0.0.0.0 --port=%v", port))
-		default:
-			return "", modifier
-		}
-	default:
-		return "", modifier
-	}
-
-	return strings.Join(commands, " && "), modifier
-}
-
-// This function provides the run command and image for a particular type of web challenge
-//
-//   - webRoot:  relative path to web challenge directory
-//
-//   - port:     web port
-//
-//   - challengeInfo
-//
-//     It returns the run command for challenge
-//     and the docker base image corresponding to language
-func GetWebChallSetup(webRoot, port string, challengeInfo []string) (string, string, func(*BeastBareDockerfile)) {
-	length := len(challengeInfo)
-	reqLength := 4
-
-	if length < reqLength {
-		for i := length; i < reqLength; i++ {
-			challengeInfo = append(challengeInfo, "default")
-		}
-	}
-
-	language := challengeInfo[1]
-	version := challengeInfo[2]
-	framework := challengeInfo[3]
-
-	cmd, modifier := getCommandAndModifierForWebChall(language, framework, webRoot, port)
-	image := core.DockerBaseImageForWebChall[language][version][framework]
-
-	return cmd, image, modifier
-}
-
-// From the provided configFIle path it generates the dockerfile for
-// the challenge and returns it as a string. This function again
-// assumes that the validation for the configFile is done beforehand
-// before calling this function.
-func GenerateDockerfile(config *cfg.BeastChallengeConfig) (string, error) {
-	log.Debug("Generating dockerfile")
-
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-
-	baseImage := config.Challenge.Env.BaseImage
-	runCmd := config.Challenge.Env.RunCmd
-	challengeType := config.Challenge.Metadata.Type
-	entrypoint := config.Challenge.Env.Entrypoint
-	setupScripts := config.Challenge.Env.SetupScripts
-	aptDeps := strings.Join(config.Challenge.Env.AptDeps[:], " ")
-	var xinetdService bool = false
-	xinetdConf := core.DEFAULT_XINETD_CONF_FILE
-	var executables []string
-	modifier := emptyFunction
-
-	// The challenge type we are looking at is service. This should be deployed
-	// using xinetd. The Dockerfile is different for this. Change the runCmd and the
-	// apt dependencies to add xinetd.
-	if challengeType == core.SERVICE_CHALLENGE_TYPE_NAME {
-		xinetdService = true
-		runCmd = cfg.SERVICE_CHALL_RUN_CMD
-		aptDeps = fmt.Sprintf("%s %s", cfg.SERVICE_CONTAINER_DEPS, aptDeps)
-		serviceExecutable := filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, config.Challenge.Env.ServicePath)
-		executables = append(executables, serviceExecutable)
-	} else if strings.HasPrefix(challengeType, "web") {
-		// Challenge type is web here, so set the required variables.
-		challengeInfo := strings.Split(challengeType, ":")
-		webPort := fmt.Sprint(config.Challenge.Env.DefaultPort)
-		var defaultRunCmd string
-		defaultRunCmd, baseImage, modifier = GetWebChallSetup(config.Challenge.Env.WebRoot, webPort, challengeInfo)
-
-		// runCmd can only be empty when the challenge has a web prefix.
-		if runCmd == "" {
-			runCmd = defaultRunCmd
-		}
-	}
-
-	if baseImage == "" {
-		baseImage = core.DEFAULT_BASE_IMAGE
-	}
-
-	log.Debugf("Command type inside root[true/false] %v", xinetdService)
-
-	if entrypoint != "" {
-		entrypoint = filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, entrypoint)
-	}
-
-	data := BeastBareDockerfile{
-		DockerBaseImage:      baseImage,
-		Ports:                strings.Trim(strings.Replace(fmt.Sprint(config.Challenge.Env.Ports), " ", " ", -1), "[]"),
-		AptDeps:              aptDeps,
-		SetupScripts:         setupScripts,
-		RunCmd:               runCmd,
-		MountVolume:          filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, relativeStaticContentDir),
-		XinetdService:        xinetdService,
-		XinetdConf:           xinetdConf,
-		RunRoot:              xinetdService,
-		Executables:          executables,
-		Entrypoint:           entrypoint,
-		EnvironmentVariables: map[string]string{},
-	}
-
-	modifier(&data)
-
-	var dockerfile bytes.Buffer
-	log.Debugf("Preparing dockerfile template")
-	dockerfileTemplate, err := template.New("dockerfile").Parse(tools.BEAST_DOCKERFILE_TEMPLATE)
-	if err != nil {
-		return "", fmt.Errorf("error while parsing Dockerfile template :: %s", err)
-	}
-
-	log.Debugf("Executing dockerfile template with challenge config")
-	err = dockerfileTemplate.Execute(&dockerfile, data)
-	if err != nil {
-		return "", fmt.Errorf("error while executing Dockerfile template :: %s", err)
-	}
-
-	log.Debugf("Dockerfile generated for the challenge")
-	return dockerfile.String(), nil
-}
-
-// Generate dockerfile context for the challnge from the challenge config
-// file path provided as an argument.
-// The config provided must be a valid beast configuration, which is to be ensured by
-// the caller. It does not check if the config even exist or is valid. The validation
-// for the dockerfile should be done before calling this function. If the file does
-// not exist or there is some error  while parsing the setup file
-// this function will simply return the error without logging anything.
-func GenerateChallengeDockerfileCtx(config *cfg.BeastChallengeConfig) (string, error) {
-	log.Debug("Generating challenge dockerfile context from config")
-	file, err := ioutil.TempFile("", "Dockerfile.*")
-	if err != nil {
-		return "", fmt.Errorf("error while creating a tempfile for Dockerfile :: %s", err)
-	}
-	defer file.Close()
-
-	dockerfile, err := GenerateDockerfile(config)
-	if err != nil {
-		return "", err
-	}
-
-	_, err = file.WriteString(dockerfile)
-	if err != nil {
-		return "", fmt.Errorf("error while writing Dockerfile to file :: %s", err)
-	}
-
-	log.Debugf("Generated dockerfile lives in : %s", file.Name())
-	return file.Name(), nil
-}
-
-// Add any additional file contexts to the map additionalCtx which needs to be inside docker /challenge
-// directory.
-func appendAdditionalFileContexts(additionalCtx map[string]string, config *cfg.BeastChallengeConfig) error {
-	log.Debug("Adding additional required file context to docker context.")
-	// If the challenge type is service, we need to add xinetd configuration to the
-	// docker directory context.
-	if config.Challenge.Metadata.Type == core.SERVICE_CHALLENGE_TYPE_NAME {
-		if additionalCtx[core.DEFAULT_XINETD_CONF_FILE] == "" {
-			log.Debug("Challenge type is service, trying to embed xinetd configuration.")
-			file, err := ioutil.TempFile("", "xinetd.conf.*")
-			if err != nil {
-				return fmt.Errorf("error while creating a tempfile for xinetdconf :: %s", err)
-			}
-			defer file.Close()
-
-			var xinetd bytes.Buffer
-			xinetdTemplate, err := template.New("xinetd").Parse(tools.XINETD_CONFIGURATION_TEMPLATE)
-			if err != nil {
-				return fmt.Errorf("error while parsing Xinetd config template :: %s", err)
-			}
-
-			port := config.Challenge.Env.GetDefaultPort()
-
-			data := BeastXinetdConf{
-				Port:        fmt.Sprintf("%d", port),
-				ServiceName: config.Challenge.Metadata.Name,
-				ServicePath: filepath.Join(core.BEAST_DOCKER_CHALLENGE_DIR, config.Challenge.Env.ServicePath),
-			}
-			err = xinetdTemplate.Execute(&xinetd, data)
-			if err != nil {
-				return fmt.Errorf("error while executing Xinetd Config template :: %s", err)
-			}
-
-			_, err = file.WriteString(xinetd.String())
-			if err != nil {
-				return fmt.Errorf("error while writing xinetd config to file :: %s", err)
-			}
-
-			log.Debugf("Successfully added xinetd config context in docker context.")
-			additionalCtx[core.DEFAULT_XINETD_CONF_FILE] = file.Name()
-		}
-	}
-
-	return nil
-}
-
-// TODO: Refactor this.
 func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.BeastChallengeConfig, defaultauthorpassword string) error {
-	// Challenge is nil, which means the challenge entry does not exist
-	// So create a new challenge entry on the basis of the fields provided
-	// in the config file for the challenge.
-	if challEntry.Name == "" {
-		// For creating a new entry for the challenge first create an entry
-		// in the challenge table using the config file.
-		userEntry, err := database.QueryFirstUserEntry("email", config.Author.Email)
-		if err != nil {
-			return fmt.Errorf("error while querying user with email %s", config.Author.Email)
+	database.DBMux.Lock()
+	defer database.DBMux.Unlock()
+	var updated database.Challenge
+	err := database.Db.Transaction(func(tx *gorm.DB) error {
+		// Reload under the same row lock used by submission/configuration updates.
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("name = ?", config.Challenge.Metadata.Name).First(&updated).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		creating := errors.Is(err, gorm.ErrRecordNotFound)
+		if !creating && updated.Instanced != config.Challenge.Metadata.Instanced {
+			return fmt.Errorf("cannot change challenge instancing mode")
+		}
+		// Resolve and validate ownership for both creation and redeployment.
+		var userEntry database.User
+		err = tx.Where("email = ?", config.Author.Email).First(&userEntry).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("query author %s: %w", config.Author.Email, err)
 		}
 
 		tags := make([]*database.Tag, len(config.Challenge.Metadata.Tags))
@@ -431,7 +152,7 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			tags[i] = &database.Tag{
 				TagName: tag,
 			}
-			if err = database.QueryOrCreateTagEntry(tags[i]); err != nil {
+			if err = tx.FirstOrCreate(tags[i], database.Tag{TagName: tag}).Error; err != nil {
 				return fmt.Errorf("error while querying the tags for challenge(%s) : %v", config.Challenge.Metadata.Name, err)
 			}
 		}
@@ -439,11 +160,11 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 		users := make([]*database.User, len(config.Maintainers)+1)
 
 		for i, user := range config.Maintainers {
-			u, err := database.QueryFirstUserEntry("email", user.Email)
-			if err != nil {
-				return fmt.Errorf("error while querying user with email %s", user.Email)
+			var u database.User
+			if err := tx.Where("email = ?", user.Email).First(&u).Error; err != nil {
+				return fmt.Errorf("query maintainer %s: %w", user.Email, err)
 			}
-			if u.ID == 0 || u.Status != 0 || (u.Role != core.USER_ROLES["author"] && u.Role != core.USER_ROLES["maintainer"] && u.Role != core.USER_ROLES["admin"]) {
+			if u.ID == 0 || !auth.UserStatusAllowsAccess(u.Status) || (u.Role != core.USER_ROLES["author"] && u.Role != core.USER_ROLES["maintainer"] && u.Role != core.USER_ROLES["admin"]) {
 				return fmt.Errorf("maintainer %s is not an active manager account", user.Email)
 			}
 			users[i] = &u
@@ -463,14 +184,14 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 				AuthModel: authModel,
 				Email:     config.Author.Email,
 			}
-			err = database.CreateUserEntry(&newUser)
+			err = tx.Create(&newUser).Error
 			if err != nil {
 				return err
 			}
 			userEntry = newUser
 			log.Infof("Author with the email address %v is created", config.Author.Email)
 		} else {
-			if userEntry.Status != 0 || (userEntry.Role != core.USER_ROLES["author"] && userEntry.Role != core.USER_ROLES["admin"]) {
+			if !auth.UserStatusAllowsAccess(userEntry.Status) || (userEntry.Role != core.USER_ROLES["author"] && userEntry.Role != core.USER_ROLES["admin"]) {
 				return fmt.Errorf("author %s is not an active author account", userEntry.Email)
 			}
 			if config.Author.Name != "" && userEntry.Name != config.Author.Name {
@@ -494,7 +215,9 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			config.Challenge.Metadata.MinPoints = config.Challenge.Metadata.Points
 		}
 		availableServerHostname := core.LOCALHOST
-		if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		if !creating {
+			availableServerHostname = updated.ServerDeployed
+		} else if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
 			availableServer, serverErr := remoteManager.ServerQueue.GetNextAvailableInstance()
 			if serverErr == nil {
 				availableServerHostname = availableServer.Name
@@ -516,131 +239,102 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			deploymentType = core.DEPLOYMENT_TYPES["docker_compose"]
 		}
 
-		*challEntry = database.Challenge{
-			Name:               config.Challenge.Metadata.Name,
-			AuthorID:           userEntry.ID,
-			Format:             config.Challenge.Metadata.Type,
-			Status:             core.DEPLOY_STATUS["undeployed"],
-			MaxAttemptLimit:    config.Challenge.Metadata.MaxAttemptLimit,
-			PreReqs:            strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
-			DynamicFlag:        config.Challenge.Metadata.DynamicFlag,
-			Flag:               config.Challenge.Metadata.Flag,
-			Type:               config.Challenge.Metadata.Type,
-			Description:        config.Challenge.Metadata.Description,
-			Assets:             strings.Join(assetsURL, core.DELIMITER),
-			AdditionalLinks:    strings.Join(config.Challenge.Metadata.AdditionalLinks, core.DELIMITER),
-			Points:             config.Challenge.Metadata.Points,
-			MinPoints:          config.Challenge.Metadata.MinPoints,
-			MaxPoints:          config.Challenge.Metadata.MaxPoints,
-			Difficulty:         config.Challenge.Metadata.Difficulty,
-			ServerDeployed:     availableServerHostname,
-			DeploymentType:     deploymentType,
-			Instanced:          config.Challenge.Metadata.Instanced,
+		desired := database.Challenge{
+			Name:            config.Challenge.Metadata.Name,
+			AuthorID:        userEntry.ID,
+			Format:          config.Challenge.Metadata.Type,
+			Status:          core.DEPLOY_STATUS["undeployed"],
+			MaxAttemptLimit: config.Challenge.Metadata.MaxAttemptLimit,
+			PreReqs:         strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
+			DynamicFlag:     config.Challenge.Metadata.DynamicFlag,
+			Flag:            config.Challenge.Metadata.Flag,
+			Type:            config.Challenge.Metadata.Type,
+			Description:     config.Challenge.Metadata.Description,
+			Assets:          strings.Join(assetsURL, core.DELIMITER),
+			AdditionalLinks: strings.Join(config.Challenge.Metadata.AdditionalLinks, core.DELIMITER),
+			Points:          config.Challenge.Metadata.Points,
+			MinPoints:       config.Challenge.Metadata.MinPoints,
+			MaxPoints:       config.Challenge.Metadata.MaxPoints,
+			Difficulty:      config.Challenge.Metadata.Difficulty,
+			ServerDeployed:  availableServerHostname,
+			DeploymentType:  deploymentType,
+			Instanced:       config.Challenge.Metadata.Instanced,
+			// Keep explicit-vs-default intent; zero resolves against the current
+			// global default, just as the staged configuration does at spawn.
 			InstanceExpiration: config.Challenge.Metadata.InstanceExpiration,
 		}
 
-		err = database.CreateChallengeEntry(challEntry)
-		if err != nil {
-			return fmt.Errorf("error while creating chall entry with config : %s : %v", err, challEntry)
-		}
-
-		for _, hint := range config.Challenge.Metadata.Hints {
-			hintEntry := database.Hint{
-				ChallengeID: challEntry.ID,
-				Points:      hint.Points,
-				Description: hint.Text,
-			}
-
-			err := database.CreateHintEntry(&hintEntry)
-			if err != nil {
-				return fmt.Errorf("error while creating hint entry: %v", err)
-			}
-		}
-
-		if err := database.SetChallengeRelations(challEntry, tags, users); err != nil {
-			return fmt.Errorf("set challenge relations: %w", err)
-		}
-	}
-
-	allocatedPorts, err := database.GetAllocatedPorts(*challEntry)
-	if err != nil {
-		return fmt.Errorf("error while getting allocated ports for : %s : %s", challEntry.Name, err)
-	}
-
-	isAllocated := func(port uint32) bool {
-		for i, p := range allocatedPorts {
-			if port == p.PortNo {
-				allocatedPorts[len(allocatedPorts)-1], allocatedPorts[i] = allocatedPorts[i], allocatedPorts[len(allocatedPorts)-1]
-				allocatedPorts = allocatedPorts[:len(allocatedPorts)-1]
-				return true
-			}
-		}
-
-		return false
-	}
-
-	if challEntry.ContainerId != "" {
-		portOwner := challEntry.ContainerId
-		if challEntry.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			portOwner = utils.ProjectNameNotInstanced(challEntry.Name)
-		}
-
-		hostPorts, err := cache.GetContainerPortsOnHost(challEntry.ServerDeployed, portOwner)
-		if err != nil {
-			return fmt.Errorf("error while parsing host port for challenge %s : %s", challEntry.Name, err)
-		}
-		// Once the challenge entry has been created, add entries to the ports
-		// table in the database with the ports to expose
-		// for the challenge.
-		// TODO: Do all this under a database transaction so that if any port
-		// request is not available
-		for _, port := range hostPorts {
-			if isAllocated(port) {
-				// The port has already been allocated to the challenge
-				// Do nothing for this.
-				continue
-			}
-
-			portEntry := database.Port{
-				ChallengeID: challEntry.ID,
-				Server:      challEntry.ServerDeployed,
-				PortNo:      port,
-			}
-
-			gotPort, err := database.PortEntryGetOrCreate(&portEntry)
-			if err != nil {
+		if creating {
+			if err := tx.Create(&desired).Error; err != nil {
 				return err
 			}
-
-			// var gotChall database.Challenge
-			// database.Db.Model(&gotPort).Related(&gotChall)
-
-			if gotPort.ChallengeID != challEntry.ID {
-				return fmt.Errorf("the port %d requested is already in use by another challenge", gotPort.PortNo)
+			updated = desired
+		} else {
+			// Redeploy is not a rescore: retain current points AND scoring bounds,
+			// runtime identity, deployment status, and all player history.
+			updates := map[string]interface{}{
+				"author_id": desired.AuthorID, "format": desired.Format, "type": desired.Type,
+				"max_attempt_limit": desired.MaxAttemptLimit, "pre_reqs": desired.PreReqs,
+				"dynamic_flag": desired.DynamicFlag, "flag": desired.Flag,
+				"description": desired.Description, "assets": desired.Assets,
+				"additional_links": desired.AdditionalLinks, "difficulty": desired.Difficulty,
+				"deployment_type": desired.DeploymentType, "instance_expiration": desired.InstanceExpiration,
+			}
+			if err := tx.Model(&updated).Omit(clause.Associations).Updates(updates).Error; err != nil {
+				return err
 			}
 		}
-	}
 
-	if len(allocatedPorts) > 0 {
-		if err = database.DeleteRelatedPorts(allocatedPorts); err != nil {
-			return fmt.Errorf("there was an error while deleting the ports which were already allocated to the challenge : %s : %s", challEntry.Name, err)
+		// Match hints by immutable text/price, not position. Never invalidate a
+		// purchase or change its historical charge. Removing/editing a purchased
+		// hint requires an explicit administrative migration, not redeployment.
+		var hints []database.Hint
+		if err := tx.Where("challenge_id = ?", updated.ID).Order("hint_id").Find(&hints).Error; err != nil {
+			return err
 		}
+		used := make(map[uint]bool)
+		for _, hint := range config.Challenge.Metadata.Hints {
+			matched := false
+			for _, old := range hints {
+				if !used[old.HintID] && old.Description == hint.Text && old.Points == hint.Points {
+					used[old.HintID], matched = true, true
+					break
+				}
+			}
+			if !matched {
+				entry := database.Hint{ChallengeID: updated.ID, Points: hint.Points, Description: hint.Text}
+				if err := tx.Create(&entry).Error; err != nil {
+					return err
+				}
+			}
+		}
+		for _, hint := range hints {
+			if used[hint.HintID] {
+				continue
+			}
+			var purchases int64
+			if err := tx.Model(&database.UserHint{}).Where("hint_id = ?", hint.HintID).Count(&purchases).Error; err != nil {
+				return err
+			}
+			if purchases > 0 {
+				return fmt.Errorf("cannot remove or edit purchased hint %d", hint.HintID)
+			}
+			if err := tx.Delete(&hint).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(&updated).Association("Tags").Replace(tags); err != nil {
+			return err
+		}
+		if err := tx.Model(&updated).Association("Users").Replace(users); err != nil {
+			return err
+		}
+		return tx.Preload("Tags").Preload("Ports").Preload("Users").First(&updated, updated.ID).Error
+	})
+	if err == nil {
+		*challEntry = updated
 	}
-
-	return nil
-}
-
-// Provides the Static Content Folder Name from the config
-func GetStaticContentDir(configFile, contextDir string) (string, error) {
-	config, err := cfg.LoadChallengeConfig(configFile)
-	if err != nil {
-		return "", fmt.Errorf("error while decoding file : %s", configFile)
-	}
-	relativeStaticContentDir := config.Challenge.Env.StaticContentDir
-	if relativeStaticContentDir == "" {
-		relativeStaticContentDir = core.PUBLIC
-	}
-	return filepath.Join(contextDir, relativeStaticContentDir), nil
+	return err
 }
 
 // Takes and save the data to transaction table
@@ -674,40 +368,6 @@ func LogTransaction(identifier string, action string, authorization string) erro
 }
 
 // Copies the Static content to the staging/static/folder
-func CopyToStaticContent(challengeName, staticContentDir string) error {
-	dirPath := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.BEAST_STATIC_FOLDER)
-	if _, err := os.Lstat(dirPath); err == nil {
-		if err := utils.RemoveDirRecursively(dirPath); err != nil {
-			return fmt.Errorf("clear static content: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect static content destination: %w", err)
-	}
-
-	err := utils.ValidateDirExists(staticContentDir)
-	if err != nil {
-		log.Warnf("%s : There is no static directory inside challenge, skipping copy.", challengeName)
-		return nil
-	}
-
-	if err := utils.CopyDirectory(staticContentDir, dirPath); err != nil {
-		return err
-	}
-	return filepath.WalkDir(dirPath, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("static asset is a symbolic link: %s", path)
-		}
-		mode := os.FileMode(0644)
-		if entry.IsDir() {
-			mode = 0755
-		}
-		return os.Chmod(path, mode)
-	})
-}
-
 func GetAvailableChallenges() ([]string, error) {
 	var challsNameList []string
 

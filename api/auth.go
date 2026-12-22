@@ -69,7 +69,7 @@ func authorizeRoles(c *gin.Context, roles int) {
 		c.Abort()
 		return
 	}
-	if user.Status != 0 || user.Role != claims.Role {
+	if !auth.UserStatusAllowsAccess(user.Status) || user.Role != claims.Role {
 		c.JSON(http.StatusUnauthorized, HTTPPlainResp{Message: "Authorization is no longer valid"})
 		c.Abort()
 		return
@@ -176,7 +176,7 @@ func login(c *gin.Context) {
 		})
 		return
 	}
-	if userEntry.Status == 1 {
+	if !auth.UserStatusAllowsAccess(userEntry.Status) {
 		c.JSON(http.StatusForbidden, HTTPPlainResp{
 			Message: "The user has been banned from this competition. Please contact competition admin for more information",
 		})
@@ -314,7 +314,7 @@ func resetPasswordHandler(c *gin.Context) {
 	username := claims.User
 
 	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil {
+	if err != nil || !auth.UserStatusAllowsAccess(user.Status) || user.Role != claims.Role {
 		c.JSON(http.StatusUnauthorized, HTTPPlainResp{
 			Message: "Unauthorized user",
 		})
@@ -327,13 +327,14 @@ func resetPasswordHandler(c *gin.Context) {
 		return
 	}
 	if claims.TokenUse == auth.PasswordResetTokenUse {
-		if err := database.ConsumeVerifiedOTP(user.Email, otpPurposePasswordReset, time.Now()); err != nil {
+		err = database.ResetPasswordWithOTP(&user, claims.ResetGrant, authModel.Password, authModel.Salt, time.Now())
+		if errors.Is(err, database.ErrOTPInvalid) {
 			c.JSON(http.StatusUnauthorized, HTTPPlainResp{Message: "Password reset grant is invalid or already used"})
 			return
 		}
+	} else {
+		err = database.UpdateUser(&user, map[string]interface{}{"Password": authModel.Password, "Salt": authModel.Salt})
 	}
-
-	err = database.UpdateUser(&user, map[string]interface{}{"Password": authModel.Password, "Salt": authModel.Salt})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, HTTPPlainResp{
 			Message: "DATABASE ERROR while processing the request.",

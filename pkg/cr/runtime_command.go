@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/sdslabs/beastv4/utils"
 )
 
 const (
@@ -60,6 +62,7 @@ func runRuntimeCommand(name string, arguments []string, options runtimeCommandOp
 	defer cancel()
 
 	command := exec.CommandContext(ctx, name, arguments...)
+	utils.ConfigureCommandProcess(command)
 	command.Dir = options.directory
 	if options.environment != nil {
 		command.Env = options.environment

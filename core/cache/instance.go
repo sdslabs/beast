@@ -28,6 +28,34 @@ type Instance struct {
 	ServerDeployed string    `json:"server_deployed"`
 }
 
+// UnmarshalJSON accepts the scalar port persisted before multi-port instances.
+// Keep the stored order: the first port is the stable legacy default.
+func (instance *Instance) UnmarshalJSON(data []byte) error {
+	type plainInstance Instance
+	var decoded plainInstance
+	wire := struct {
+		*plainInstance
+		Port json.RawMessage `json:"port"`
+	}{plainInstance: &decoded}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if len(wire.Port) > 0 {
+		if err := json.Unmarshal(wire.Port, &decoded.Port); err != nil {
+			var port uint32
+			if err := json.Unmarshal(wire.Port, &port); err != nil {
+				return fmt.Errorf("invalid instance port: %w", err)
+			}
+			decoded.Port = []uint32{port}
+		}
+	}
+	if decoded.DefaultPort == 0 && len(decoded.Port) > 0 {
+		decoded.DefaultPort = decoded.Port[0]
+	}
+	*instance = Instance(decoded)
+	return nil
+}
+
 func (instance *Instance) PortOwnerID() string {
 	if instance.PortOwner != "" {
 		return instance.PortOwner
@@ -159,6 +187,9 @@ func DeleteInstance(instanceID string) error {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
+	if err := migrateInstanceDeletionQueue(ctx); err != nil {
+		return err
+	}
 	key := utils.InstanceToKey(instanceID)
 	data, err := Cache.Get(ctx, key).Bytes()
 	if err != nil {
@@ -174,11 +205,19 @@ func DeleteInstance(instanceID string) error {
 	userKey := utils.UserChallengeToKey(instance.UserID, instance.ChallengeName)
 	expiryKey := utils.InstanceExpiryToKey(instanceID)
 	if err := Cache.Eval(ctx, `
-		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
+		-- Redis script errors do not roll back preceding writes. Read/type-check
+		-- every key before unlinking anything, and compare the metadata snapshot.
+		local owner = redis.call("GET", KEYS[2])
+		redis.call("SISMEMBER", KEYS[4], ARGV[1])
+		redis.call("SISMEMBER", KEYS[5], ARGV[1])
+		if redis.call("GET", KEYS[1]) ~= ARGV[2] then
+			return redis.error_reply("instance metadata changed")
+		end
+		if owner == ARGV[1] then redis.call("DEL", KEYS[2]) end
 		redis.call("DEL", KEYS[1], KEYS[3])
 		redis.call("SREM", KEYS[4], ARGV[1])
 		redis.call("SREM", KEYS[5], ARGV[1])
-		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID).Err(); err != nil {
+		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID, data).Err(); err != nil {
 		return fmt.Errorf("delete instance metadata: %w", err)
 	}
 
@@ -273,6 +312,9 @@ func QueueInstanceForDeletion(instanceID string) error {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
+	if err := migrateInstanceDeletionQueue(ctx); err != nil {
+		return err
+	}
 	key := utils.InstanceToKey(instanceID)
 
 	data, err := Cache.Get(ctx, key).Bytes()
@@ -292,9 +334,10 @@ func QueueInstanceForDeletion(instanceID string) error {
 	queued, err := Cache.Eval(ctx, `
 		if redis.call("EXISTS", KEYS[3]) == 1 or redis.call("GET", KEYS[1]) ~= ARGV[2]
 			or redis.call("SISMEMBER", KEYS[4], ARGV[1]) == 0 then return 0 end
+		local owner = redis.call("GET", KEYS[2])
 		redis.call("SADD", KEYS[5], ARGV[1])
 		redis.call("SREM", KEYS[4], ARGV[1])
-		if redis.call("GET", KEYS[2]) == ARGV[1] then redis.call("DEL", KEYS[2]) end
+		if owner == ARGV[1] then redis.call("DEL", KEYS[2]) end
 		return 1`, []string{key, userKey, expiryKey, utils.InstancesSetKey, utils.InstanceDeletionQueue}, instanceID, data).Int()
 	if err != nil {
 		return fmt.Errorf("failed to queue instance for deletion: %w", err)
@@ -320,7 +363,84 @@ func PendingInstanceDeletions() ([]string, error) {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
+	if err := migrateInstanceDeletionQueue(ctx); err != nil {
+		return nil, err
+	}
 	return Cache.SMembers(ctx, utils.InstanceDeletionQueue).Result()
+}
+
+// migrateInstanceDeletionQueue restores the original serialized metadata before
+// replacing the legacy list with IDs. The compare-and-swap script validates all
+// reads before its first write: Lua errors do not roll back Redis mutations.
+// Conflicting metadata or malformed payloads leave the entire list untouched for
+// operator reconciliation, rather than discarding ownership or pending work.
+// Legacy upgrades require LRANGE in the service ACL, in addition to the existing
+// list/set/script grants. Already migrated queues need no new commands.
+func migrateInstanceDeletionQueue(ctx context.Context) error {
+	for {
+		payloads, err := Cache.Eval(ctx, `
+			local length = redis.pcall("LLEN", KEYS[1])
+			-- Sets are already migrated. Other wrong types are rejected by the
+			-- caller's set operation before it writes any metadata.
+			if type(length) == "table" or length == 0 then return {} end
+			return redis.call("LRANGE", KEYS[1], 0, -1)`,
+			[]string{utils.InstanceDeletionQueue}).StringSlice()
+		if err != nil {
+			return fmt.Errorf("read legacy instance deletion queue: %w", err)
+		}
+		if len(payloads) == 0 {
+			return nil
+		}
+		keys := []string{utils.InstanceDeletionQueue, utils.InstancesSetKey}
+		args := make([]any, 0, 2*len(payloads))
+		seen := make(map[string]string)
+		for _, payload := range payloads {
+			var instance Instance
+			if err := json.Unmarshal([]byte(payload), &instance); err != nil {
+				return fmt.Errorf("decode legacy instance deletion: %w", err)
+			}
+			if instance.InstanceID == "" {
+				return fmt.Errorf("legacy instance deletion has no instance ID")
+			}
+			if previous, ok := seen[instance.InstanceID]; ok && previous != payload {
+				return fmt.Errorf("conflicting legacy deletion payloads for %s", instance.InstanceID)
+			}
+			seen[instance.InstanceID] = payload
+			keys = append(keys, utils.InstanceToKey(instance.InstanceID))
+			args = append(args, payload, instance.InstanceID)
+		}
+		migrated, err := Cache.Eval(ctx, `
+			local length = redis.pcall("LLEN", KEYS[1])
+			if type(length) == "table" or length ~= #KEYS - 2 then return 0 end
+			local entries = redis.call("LRANGE", KEYS[1], 0, -1)
+			if #entries ~= #KEYS - 2 then return 0 end
+			for i, payload in ipairs(entries) do
+				if payload ~= ARGV[2*i-1] then return 0 end
+				local metadata = redis.call("GET", KEYS[i+2])
+				if metadata and metadata ~= payload then
+					return redis.error_reply("conflicting legacy instance metadata")
+				end
+				redis.call("SISMEMBER", KEYS[2], ARGV[2*i])
+			end
+			-- No fallible reads/type checks follow the first write. Preserve the
+			-- full payload (including unknown fields), not a re-encoded Instance.
+			for i, payload in ipairs(entries) do
+				redis.call("SET", KEYS[i+2], payload)
+				redis.call("SREM", KEYS[2], ARGV[2*i])
+			end
+			redis.call("DEL", KEYS[1])
+			for i = 1, #entries do
+				redis.call("SADD", KEYS[1], ARGV[2*i])
+			end
+			return 1`, keys, args...).Int()
+		if err != nil {
+			return fmt.Errorf("migrate legacy instance deletion queue: %w", err)
+		}
+		if migrated == 1 {
+			return nil
+		}
+		// Another controller changed the snapshot; retry without losing work.
+	}
 }
 
 func GetExpiredInstances() ([]*Instance, error) {

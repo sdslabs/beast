@@ -48,28 +48,19 @@ text = "A bounded hint"
 points = 50
 ```
 
-`flag` may be empty only when `dynamicFlag = true`. `maxAttemptLimit = 0` means unlimited attempts. Point ranges must be internally consistent. Prerequisites must be valid challenge names, links must be HTTP(S), and each asset must exist beneath `static_dir` (default `public`).
+`flag` may be empty only when `dynamicFlag = true`. `maxAttemptLimit = 0` means unlimited attempts. Point ranges must be internally consistent. Prerequisites must be valid challenge names, links must be HTTP(S), and each asset must exist beneath `static_dir` (default challenge root).
 
 Instanced challenges create per-user runtime instances. Expiration falls back to the global instance default when omitted; extensions and per-user counts are capped globally.
 
-## Generated environments
+## Dockerfile environments
 
-Non-static generated challenge images use `[challenge.env]`:
+Non-static challenges require a Dockerfile or a Compose definition. The Dockerfile defaults to `Dockerfile` in the challenge root. Install dependencies and specify the runtime user and command in the image. Beast drops all capabilities and enables no-new-privileges.
 
 ```toml
 [challenge.env]
 ports = [8080]
 default_port = 8080
-apt_deps = []
-setup_scripts = ["setup.sh"]
-static_dir = "public"
-base_image = "ubuntu:24.04"
-run_cmd = "./server"
-service_path = ""
-web_root = "challenge"
-entrypoint = ""
-docker_context = ""
-xinetd_conf = ""
+docker_context = "Dockerfile"
 traffic = "tcp"
 
 [[challenge.env.var]]
@@ -82,13 +73,10 @@ Rules:
 - One to three unique container ports in `1..65535` are allowed; `default_port` must be one of them.
 - Instance responses contain all allocated host ports in the `port` array, ordered by the configured container ports or, for Compose, alphabetically by variable name. The response's `default_port` is the host port corresponding to the configured default.
 - `traffic` is `tcp` or `udp`.
-- `base_image` must be in the administrator allowlist.
-- Setup scripts run at image-build time and therefore are trusted code.
-- Environment `value` is a path to a file inside the challenge, not a literal secret. Beast reads the file and injects its content.
-- `run_cmd` and `entrypoint` are mutually exclusive. An explicit entrypoint may run as the image user/root; use it only when required.
+- Environment `value` names a file inside the challenge. Beast passes the container path (for example `/challenge/secrets/flag`) as the variable value. The Dockerfile must copy that file into the image.
 - `docker_context` names a Dockerfile inside the challenge. Custom Dockerfiles are trusted build code.
 
-Static challenges need only `static_dir`; no port or runtime command is required.
+Static challenges need no runtime. Only files named in `assets` are published. Set `static_dir` to use a separate asset directory excluded from the image build context.
 
 ## Compose environments
 
@@ -99,9 +87,9 @@ default_port_var = "APP_PORT"
 static_dir = "public"
 ```
 
-Compose port bindings use variables assigned by Beast, for example `${APP_PORT}:8080`. Only port interpolation is accepted. The parser rejects unknown fields and security-sensitive runtime controls including privileged mode, host network/PID/IPC, devices, Docker socket access, unsafe mounts, namespace sharing, added capabilities, and arbitrary restart ownership. Build contexts and Dockerfiles must remain inside the challenge directory, and every service must comply with global resource ceilings.
+Use a distinct host variable per binding, for example `${APP_PORT}:8080` or `${DNS_PORT}:53/udp`. Only port interpolation is accepted. Each service must drop all capabilities and enable `no-new-privileges:true`. Only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, and `SETUID` may be added back. Build contexts and Dockerfiles must remain inside the challenge directory, and every service must comply with global resource ceilings.
 
-When `docker_compose` is present, generated-image fields such as `run_cmd`, `entrypoint`, `base_image`, `apt_deps`, and `setup_scripts` are ignored.
+`docker_compose` and `docker_context` are mutually exclusive.
 
 ## Resources
 

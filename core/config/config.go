@@ -108,6 +108,20 @@ var gitBranchPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 // port = "5432"
 // sslmode = "prefer"
 // sslrootcert = ""
+// # Opt in only when an external encrypted route (Tailscale/SSH tunnel) is secured.
+// externally_secured_transport = false
+//
+// # Configuration to connect to Redis
+// [redis_config]
+// host = "localhost"
+// port = "6379"
+// user = "beast"
+// password = "12345678"
+// tls = false
+// ca_file = ""
+// server_name = ""
+// # Separate Redis opt-in; only for an externally encrypted, authenticated route.
+// externally_secured_transport = false
 // ```
 type BeastConfig struct {
 	AllowedBaseImages    []string                   `toml:"allowed_base_images"`
@@ -198,8 +212,7 @@ func (config *InstanceConfig) Validate() {
 	if config.DefaultExpiration <= 0 {
 		config.DefaultExpiration = core.DEFAULT_MINIMUM_EXTEND_TIME
 	}
-	if config.MaxExtension <= config.DefaultExpiration {
-		config.DefaultExpiration = core.DEFAULT_MINIMUM_EXTEND_TIME
+	if config.MaxExtension <= 0 {
 		config.MaxExtension = core.DEFAULT_MAXIMUM_EXTEND_TIME
 	}
 	if config.MaxInstancesPerUser <= 0 {
@@ -268,13 +281,13 @@ func (config *BeastConfig) ValidateConfig() error {
 		}
 
 		server.Name = name
-		config.AvailableServers[name] = server
 		if server.Active {
 			err := server.ValidateServerConfig()
 			if err != nil {
 				return fmt.Errorf("validate server %q: %w", name, err)
 			}
 		}
+		config.AvailableServers[name] = server
 	}
 
 	if config.BeastStaticUrl != "" {
@@ -292,7 +305,8 @@ func (config *BeastConfig) ValidateConfig() error {
 		return fmt.Errorf("jwt_secret must contain at least 32 bytes")
 	}
 
-	for _, gitRemote := range config.GitRemotes {
+	for index := range config.GitRemotes {
+		gitRemote := &config.GitRemotes[index]
 		if gitRemote.Active {
 			err := gitRemote.ValidateGitConfig()
 			if err != nil {
@@ -470,24 +484,26 @@ func (config *GitRemote) ValidateGitConfig() error {
 }
 
 type PsqlConfig struct {
-	User        string `toml:"user"`
-	Password    string `toml:"password"`
-	Dbname      string `toml:"dbname"`
-	Host        string `toml:"host"`
-	Port        string `toml:"port"`
-	SslMode     string `toml:"sslmode"`
-	SSLRootCert string `toml:"sslrootcert"`
+	User                       string `toml:"user"`
+	Password                   string `toml:"password"`
+	Dbname                     string `toml:"dbname"`
+	Host                       string `toml:"host"`
+	Port                       string `toml:"port"`
+	SslMode                    string `toml:"sslmode"`
+	SSLRootCert                string `toml:"sslrootcert"`
+	ExternallySecuredTransport bool   `toml:"externally_secured_transport"`
 }
 
 type RedisConfig struct {
-	User       string `toml:"user"`
-	Password   string `toml:"password"`
-	Host       string `toml:"host"`
-	Port       string `toml:"port"`
-	Db         uint32 `toml:"db"`
-	TLS        bool   `toml:"tls"`
-	CAFile     string `toml:"ca_file"`
-	ServerName string `toml:"server_name"`
+	User                       string `toml:"user"`
+	Password                   string `toml:"password"`
+	Host                       string `toml:"host"`
+	Port                       string `toml:"port"`
+	Db                         uint32 `toml:"db"`
+	TLS                        bool   `toml:"tls"`
+	CAFile                     string `toml:"ca_file"`
+	ServerName                 string `toml:"server_name"`
+	ExternallySecuredTransport bool   `toml:"externally_secured_transport"`
 }
 
 func (config *PsqlConfig) ValidatePsqlConfig() error {
@@ -513,7 +529,8 @@ func (config *PsqlConfig) ValidatePsqlConfig() error {
 	if ip := net.ParseIP(config.Host); ip != nil {
 		isLoopback = ip.IsLoopback()
 	}
-	if !isLoopback && config.SslMode != "verify-full" {
+	usesExternalTransport := !isLoopback && config.SslMode != "verify-full"
+	if usesExternalTransport && !config.ExternallySecuredTransport {
 		return errors.New("psql sslmode verify-full is required for non-loopback connections")
 	}
 	if config.SslMode == "verify-ca" || config.SslMode == "verify-full" {
@@ -531,6 +548,9 @@ func (config *PsqlConfig) ValidatePsqlConfig() error {
 	} else if config.SSLRootCert != "" {
 		return errors.New("psql sslrootcert requires sslmode verify-ca or verify-full")
 	}
+	if usesExternalTransport {
+		log.Warn("PostgreSQL externally_secured_transport exception enabled: PostgreSQL peer certificate is not fully verified; the operator must ensure the entire route is encrypted and the intended peer is authenticated externally")
+	}
 	return nil
 }
 
@@ -546,11 +566,15 @@ func (config *RedisConfig) ValidateRedisConfig() error {
 	}
 	if !config.TLS {
 		ip := net.ParseIP(config.Host)
-		if config.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		usesExternalTransport := config.Host != "localhost" && (ip == nil || !ip.IsLoopback())
+		if usesExternalTransport && !config.ExternallySecuredTransport {
 			return errors.New("TLS is required for non-loopback Redis connections")
 		}
 		if config.CAFile != "" || config.ServerName != "" {
 			return errors.New("Redis CA file and server name require TLS")
+		}
+		if usesExternalTransport {
+			log.Warn("Redis externally_secured_transport exception enabled: Redis application-level TLS is off; the operator must ensure the entire route is encrypted and the intended peer is authenticated externally")
 		}
 		return nil
 	}

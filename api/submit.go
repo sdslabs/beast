@@ -62,14 +62,7 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	username, err := coreUtils.GetUser(c.GetHeader("Authorization"))
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
-
+	user := c.MustGet("authenticatedUser").(database.User)
 	if challId == "" {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: "Id of the challenge is a required parameter to process request.",
@@ -80,21 +73,6 @@ func submitFlagHandler(c *gin.Context) {
 	if flag == "" {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{
 			Error: "Flag for the challenge is a required parameter to process request.",
-		})
-		return
-	}
-
-	user, err := database.QueryFirstUserEntry("username", username)
-	if err != nil || user.ID == 0 {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Unauthorized user",
-		})
-		return
-	}
-
-	if user.Status == 1 {
-		c.JSON(http.StatusUnauthorized, HTTPErrorResp{
-			Error: "Banned user",
 		})
 		return
 	}
@@ -170,7 +148,6 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	isCheating := false
 	if challenge.DynamicFlag {
 		validFlags, err := database.QueryDynamicFlagEntries(map[string]interface{}{
 			"Name": challenge.Name,
@@ -223,7 +200,8 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	wonSolveRace, err := database.MarkSubmissionSolved(user.ID, challenge.ID, flag, isCheating, now)
+	dynamic := config.Cfg.CompetitionInfo.DynamicScore
+	wonSolveRace, err := database.AwardSolve(user.ID, challenge.ID, flag, dynamic, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{
 			Error: "DATABASE ERROR while processing the request.",
@@ -238,23 +216,9 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
-	challengePoints := challenge.Points
-	if err := database.AwardUserScore(user.ID, int64(challengePoints)); err != nil {
-		c.JSON(http.StatusInternalServerError, HTTPErrorResp{
-			Error: "DATABASE ERROR while processing the request.",
-		})
-		return
+	if dynamic {
+		notifyDynamicScoreWorker()
 	}
-
-	log.Debugf("Dynamic scoring is set to %t", config.Cfg.CompetitionInfo.DynamicScore)
-	if config.Cfg.CompetitionInfo.DynamicScore {
-		if err := database.MarkDynamicScoreDirty(challenge.ID, user.ID, now); err != nil {
-			log.Errorf("failed to mark dynamic score dirty for challenge %s: %v", challenge.Name, err)
-		} else {
-			notifyDynamicScoreWorker()
-		}
-	}
-
 	markLeaderboardCachesStale()
 
 	c.JSON(http.StatusOK, FlagSubmitResp{

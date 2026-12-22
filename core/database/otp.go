@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/sdslabs/beastv4/pkg/auth"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -29,13 +31,7 @@ type OTP struct {
 	CodeHash []byte
 	Attempts uint
 	SentAt   time.Time
-}
-
-func ClearLegacyOTPSecrets() error {
-	if !Db.Migrator().HasColumn(&OTP{}, "code") {
-		return nil
-	}
-	return Db.Exec("UPDATE otps SET code = ''").Error
+	GrantID  string
 }
 
 func IssueOTP(email, purpose string, codeHash []byte, now, expiry time.Time) error {
@@ -59,6 +55,7 @@ func IssueOTP(email, purpose string, codeHash []byte, now, expiry time.Time) err
 		entry.SentAt = now
 		entry.Attempts = 0
 		entry.Verified = false
+		entry.GrantID = ""
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return tx.Create(&entry).Error
 		}
@@ -67,10 +64,18 @@ func IssueOTP(email, purpose string, codeHash []byte, now, expiry time.Time) err
 }
 
 func VerifyOTPCode(email, purpose string, codeHash []byte, now time.Time) error {
+	_, err := VerifyOTPCodeGrant(email, purpose, codeHash, now)
+	return err
+}
+
+// VerifyOTPCodeGrant returns the identity of this verification while the OTP row
+// is locked. A later issuance or verification cannot substitute a different grant.
+func VerifyOTPCodeGrant(email, purpose string, codeHash []byte, now time.Time) (string, error) {
 	DBMux.Lock()
 	defer DBMux.Unlock()
 
 	var result error
+	var grant string
 	err := Db.Transaction(func(tx *gorm.DB) error {
 		var entry OTP
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("email = ?", email).First(&entry).Error; err != nil {
@@ -88,18 +93,63 @@ func VerifyOTPCode(email, purpose string, codeHash []byte, now time.Time) error 
 			result = ErrOTPInvalid
 			return tx.Model(&entry).Update("attempts", entry.Attempts).Error
 		default:
+			id, err := uuid.NewRandom()
+			if err != nil {
+				return err
+			}
+			grant = id.String()
 			result = nil
 			return tx.Model(&entry).Updates(map[string]interface{}{
 				"verified":  true,
+				"grant_id":  grant,
 				"code_hash": []byte(nil),
 			}).Error
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return result
+	return grant, result
+}
+
+// ResetPasswordWithOTP consumes only the verified password-reset grant named by
+// the token. The row lock serializes issuance/verification/consumption across
+// processes; the password write and deletion either both commit or both roll back.
+func ResetPasswordWithOTP(user *User, grant string, password, salt []byte, now time.Time) error {
+	if user == nil || user.ID == 0 || grant == "" {
+		return ErrOTPInvalid
+	}
+	DBMux.Lock()
+	defer DBMux.Unlock()
+
+	return Db.Transaction(func(tx *gorm.DB) error {
+		var entry OTP
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("email = ?", user.Email).First(&entry).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrOTPInvalid
+			}
+			return err
+		}
+		if !entry.Verified || entry.Purpose != "password_reset" || entry.GrantID != grant || !now.Before(entry.Expiry) {
+			return ErrOTPInvalid
+		}
+		var current User
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, user.ID).Error; err != nil {
+			return err
+		}
+		if current.Username != user.Username || current.Email != user.Email || current.Role != user.Role || !auth.UserStatusAllowsAccess(current.Status) {
+			return ErrOTPInvalid
+		}
+		update := tx.Model(&current).Updates(map[string]interface{}{"password": password, "salt": salt})
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected != 1 {
+			return ErrOTPInvalid
+		}
+		return tx.Delete(&entry).Error
+	})
 }
 
 func DeleteOTPEntry(email string) error {

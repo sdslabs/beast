@@ -40,7 +40,7 @@ func TestStagedComposePortsWithoutSourceTree(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := staged.Challenge.Env.LoadStagedComposePorts(stage); err != nil {
+			if err := staged.RestoreRuntime(stage); err != nil {
 				t.Fatal(err)
 			}
 			if staged.Challenge.Env.DefaultPortVar != c.Challenge.Env.DefaultPortVar {

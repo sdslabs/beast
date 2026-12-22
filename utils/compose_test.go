@@ -16,6 +16,15 @@ func writeCompose(t *testing.T, content string) string {
 	return path
 }
 
+func TestManagedPortMustControlExactlyOneHostBinding(t *testing.T) {
+	for _, ports := range []string{`"80:${PORT}"`, `"1${PORT}:80"`, `"${PORT}:65536"`, `"${PORT}:80","${PORT}:81"`} {
+		path := writeCompose(t, "services:\n  app:\n    cap_drop: [ALL]\n    security_opt: [no-new-privileges:true]\n    ports: ["+ports+"]\n")
+		if _, err := ExtractPortsFromCompose(path); err == nil {
+			t.Errorf("accepted unmanaged or conflicting binding %s", ports)
+		}
+	}
+}
+
 func TestExtractPortsFromComposeRejectsHostEscapeSettings(t *testing.T) {
 	tests := []struct {
 		name    string

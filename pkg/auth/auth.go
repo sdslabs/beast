@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 
-	_ "github.com/jinzhu/gorm/dialects/sqlite"
 	"golang.org/x/crypto/pbkdf2"
 )
 

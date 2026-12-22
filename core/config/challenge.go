@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/mail"
 	"net/url"
 	"os"
@@ -18,12 +19,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const SERVICE_CONTAINER_DEPS string = "xinetd"
-const SERVICE_CHALL_RUN_CMD string = "xinetd -dontfork"
-
 var challengeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 var environmentKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-var generatedPathPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$`)
 
 func IsValidChallengeName(name string) bool {
 	return challengeNamePattern.MatchString(name)
@@ -63,9 +60,9 @@ func (Metadata *ChallengeMetadata) PopulateChallengeMetadata() {
 }
 
 func (Env *ChallengeEnv) PopulateChallengeEnv() {
-	Env.AptDeps = []string{}
+
 	Env.Ports = []uint32{}
-	Env.SetupScripts = []string{}
+
 	Env.StaticContentDir = core.PUBLIC
 }
 
@@ -124,12 +121,13 @@ func (config *Challenge) ValidateRequiredFields(challdir string) error {
 		log.Debugf("Error while validating `ChallengeMetadata`'s required fields : %s", err.Error())
 		return err
 	} else if staticChall {
-		log.Debugf("Challenge provided is a static challenge.")
-		if config.Env.StaticContentDir == "" {
-			config.Env.StaticContentDir = core.PUBLIC
+		if config.Metadata.Instanced {
+			return errors.New("static challenges cannot be instanced")
 		}
-		if err := validateChallengeDir(challdir, config.Env.StaticContentDir, "static_dir"); err != nil {
-			return err
+		if config.Env.StaticContentDir != "" {
+			if err := validateChallengeDir(challdir, config.Env.StaticContentDir, "static_dir"); err != nil {
+				return err
+			}
 		}
 		return config.Metadata.ValidateAssets(challdir, config.Env.StaticContentDir)
 	}
@@ -176,10 +174,6 @@ type ChallengeMetadata struct {
 	Difficulty         string   `toml:"difficulty"`
 	Instanced          bool     `toml:"instanced"`
 	InstanceExpiration int64    `toml:"instance_expiration"`
-}
-
-func (config *ChallengeMetadata) IsInstanced() bool {
-	return config.Instanced
 }
 
 func (config *ChallengeMetadata) GetInstanceExpiration() int64 {
@@ -255,13 +249,16 @@ func (config *ChallengeMetadata) ValidateAssets(challengeDir, staticContentDir s
 		return nil
 	}
 	if staticContentDir == "" {
-		staticContentDir = core.PUBLIC
+		staticContentDir = "."
 	}
 	staticRoot, err := utils.ResolvePathWithin(challengeDir, staticContentDir)
 	if err != nil {
 		return fmt.Errorf("invalid static asset root: %w", err)
 	}
 	for _, asset := range config.Assets {
+		if !fs.ValidPath(asset) || asset == "." || strings.Contains(asset, core.DELIMITER) || strings.Contains(asset, `\`) {
+			return fmt.Errorf("invalid asset path %q: non-canonical or escapes root", asset)
+		}
 		assetPath, err := utils.ResolvePathWithin(staticRoot, asset)
 		if err != nil {
 			return fmt.Errorf("invalid challenge asset %q: %w", asset, err)
@@ -273,86 +270,13 @@ func (config *ChallengeMetadata) ValidateAssets(challengeDir, staticContentDir s
 	return nil
 }
 
-// This contains challenge specific properties which includes the following toml fields
-//
-// ```toml
-// # Ports to reserve for the challenge, we bind only one of these to host other are for internal communictaions only.
-// # Should be within a particular permissible range.
-// ports = [0, 0]
-// default_port = 0 # Default port to use for any port specific action by beast. This is the container port.
-//
-// # Ports can also be specified as a mapping between host and the container.
-// # This can be used when we need customized port mapping between container and the host.
-// port_mappings = ["10001:80"]
-//
-// # Dependencies required by challenge, installed using default package manager of base image apt for most cases.
-// apt_deps = ["", ""]
-//
-// # A list of setup scripts to run for building challenge enviroment.
-// # Keep in mind that these are only for building the challenge environment and are executed
-// # in the iamge building step of the deployment pipeline.
-// setup_scripts = ["", ""]
-//
-// # A directory containing any of the static assets for the challenge, exposed by beast static endpoint.
-// static_dir = ""
-//
-// # Command to execute inside the container, if a predefined type is being used try to
-// # use an existing field to let beast automatically calculate what command to run.
-// # If you want to host a binary using xinetd use type service and specify absolute path
-// # of the service using service_path field.
-// run_cmd = ""
-//
-// # Similar to run_cmd but in this case you have the entire container to yourself
-// # and everything you are doing is done using root permissions inside the container
-// # When using this keep in mind you are root inside the container.
-// entrypoint = ""
-//
-// # Relative path to binary which needs to be executed when the specified
-// # Type for the challenge is service.
-// # This can be anything which can be exeucted, a python file, a binary etc.
-// service_path = ""
-//
-// # Relative directory corresponding to root of the challenge where the root
-// # of the web application lies.
-// web_root = ""
-//
-// # Any custom base image you might want to use for your particular challenge.
-// # Exists for flexibility reasons try to use existing base iamges wherever possible.
-// base_image = ""
-//
-// # Docker file name for specific type challenge - `docker`.
-// # Helps to build flexible images for specific user-custom challenges
-// docket_context = ""
-//
-// # Environment variables that can be used in the application code.
-// [[var]]
-//
-//	key = ""
-//	value = ""
-//
-// [[var]]
-//
-//	key = ""
-//	value = ""
-//
-// Type of traffic to expose through the port mapping provided.
-// traffic = "udp" / "tcp"
-// ```
 type ChallengeEnv struct {
-	AptDeps          []string         `toml:"apt_deps"`
 	Ports            []uint32         `toml:"ports"`
 	DefaultPort      uint32           `toml:"default_port"`
 	PortVariables    []string         `toml:"-"`
 	DefaultPortVar   string           `toml:"default_port_var"`
-	SetupScripts     []string         `toml:"setup_scripts"`
 	StaticContentDir string           `toml:"static_dir"`
-	RunCmd           string           `toml:"run_cmd"`
-	BaseImage        string           `toml:"base_image"`
-	WebRoot          string           `toml:"web_root"`
-	ServicePath      string           `toml:"service_path"`
-	Entrypoint       string           `toml:"entrypoint"`
 	DockerCtx        string           `toml:"docker_context"`
-	XinetdConf       string           `toml:"xinetd_conf"`
 	DockerCompose    string           `toml:"docker_compose"`
 	EnvironmentVars  []EnvironmentVar `toml:"var"`
 	Traffic          string           `toml:"traffic"`
@@ -365,18 +289,20 @@ func (config *ChallengeEnv) TrafficType() cr.TrafficType {
 	return cr.TrafficType(config.Traffic)
 }
 
-// GetDefaultPort returns the default port used by the challenge from the challenge environment
-// configuration.
-func (config *ChallengeEnv) GetDefaultPort() uint32 {
-	if config.DefaultPort != 0 {
-		return config.DefaultPort
+// RestoreRuntime reloads defaults and derived ports from a validated stage
+// without requiring the worker's build context on the controller.
+func (config *BeastChallengeConfig) RestoreRuntime(dir string) error {
+	if err := config.Resources.ValidateRequiredFields(); err != nil {
+		return err
 	}
-	ports := config.Ports
-	if len(ports) == 0 {
-		return 0
+	env := &config.Challenge.Env
+	if env.DockerCompose != "" {
+		return env.loadStagedComposePorts(dir)
 	}
-
-	return ports[0]
+	if env.DockerCtx == "" {
+		env.DockerCtx = core.DEFAULT_DOCKER_FILE
+	}
+	return env.ExtractPorts()
 }
 
 func validateChallengeFile(challengeDir, relativePath, field string) error {
@@ -401,138 +327,32 @@ func validateChallengeDir(challengeDir, relativePath, field string) error {
 	return nil
 }
 
-func validateGeneratedChallengeFile(challengeDir, relativePath, field string, setupScripts []string) error {
-	cleaned := filepath.ToSlash(filepath.Clean(relativePath))
-	if !generatedPathPattern.MatchString(cleaned) || cleaned == "." || strings.Contains(cleaned, "../") {
-		return fmt.Errorf("invalid %s path %q", field, relativePath)
-	}
-	if err := validateChallengeFile(challengeDir, cleaned, field); err == nil {
-		return nil
-	} else if _, statErr := os.Lstat(filepath.Join(challengeDir, filepath.FromSlash(cleaned))); !os.IsNotExist(statErr) {
-		return err
-	}
-	if len(setupScripts) == 0 {
-		return fmt.Errorf("%s %q does not exist and no setup script generates it", field, relativePath)
-	}
-	return nil
-}
-
-// ValidateRequiredFields validates required fields for the Challenge environment configuration.
-// This requires challenge type to be passed so that we can verfiy based on type
-// of the challenge.
-func (config *ChallengeEnv) ValidateRequiredFields(challType string, challdir string) error {
-	// Validate port related stuff for the challenge environment configuration.
-
+func (config *ChallengeEnv) ValidateRequiredFields(_ string, challdir string) error {
 	if config.StaticContentDir != "" {
 		if err := validateChallengeDir(challdir, config.StaticContentDir, "static_dir"); err != nil {
 			return err
 		}
 	}
-
-	if config.Entrypoint != "" && config.RunCmd != "" {
-		return fmt.Errorf("run_cmd cannot be non empty when entrypoint is provided")
-	}
-
 	if config.DockerCompose != "" {
-		if err := validateChallengeFile(challdir, config.DockerCompose, "docker_compose"); err != nil {
-			return err
-		}
-
-		// Warn if other configuration fields are specified when docker_compose is provided
-		if config.RunCmd != "" {
-			log.Warn("run_cmd will be ignored when docker_compose is specified")
-		}
-		if config.Entrypoint != "" {
-			log.Warn("entrypoint will be ignored when docker_compose is specified")
-		}
 		if config.DockerCtx != "" {
-			log.Warn("docker_context will be ignored when docker_compose is specified")
+			return errors.New("choose docker_context or docker_compose, not both")
 		}
-		if config.BaseImage != core.DEFAULT_BASE_IMAGE {
-			log.Warn("base_image will be ignored when docker_compose is specified")
-		}
-		if config.WebRoot != "" {
-			log.Warn("web_root will be ignored when docker_compose is specified")
-		}
-		if config.ServicePath != "" {
-			log.Warn("service_path will be ignored when docker_compose is specified")
-		}
-		if len(config.AptDeps) > 0 {
-			log.Warn("apt_deps will be ignored when docker_compose is specified")
-		}
-		if len(config.SetupScripts) > 0 {
-			log.Warn("setup_scripts will be ignored when docker_compose is specified")
-		}
-
-		if err := config.ExtractPortsCompose(challdir); err != nil {
-			return err
-		}
-		return nil
+		return config.ExtractPortsCompose(challdir)
 	}
-
 	if err := config.ExtractPorts(); err != nil {
 		return err
 	}
-
-	// Run command is only a required value in case of bare challenge types.
-	if config.RunCmd == "" && config.Entrypoint == "" && config.DockerCtx == "" && config.DockerCompose == "" && challType == core.BARE_CHALLENGE_TYPE_NAME {
-		return fmt.Errorf("a valid run_cmd should be provided for the challenge environment")
+	if config.DockerCtx == "" {
+		config.DockerCtx = core.DEFAULT_DOCKER_FILE
 	}
-
-	if config.BaseImage == "" {
-		config.BaseImage = core.DEFAULT_BASE_IMAGE
+	if err := validateChallengeFile(challdir, config.DockerCtx, "docker_context"); err != nil {
+		return err
 	}
-
-	if !utils.StringInSlice(config.BaseImage, Cfg.AllowedBaseImages) {
-		return fmt.Errorf("the base image: %s is not supported", config.BaseImage)
-	}
-	if config.DockerCtx != "" {
-		if err := validateChallengeFile(challdir, config.DockerCtx, "docker_context"); err != nil {
-			return err
-		}
-	}
-	if config.XinetdConf != "" {
-		if err := validateChallengeFile(challdir, config.XinetdConf, "xinetd_conf"); err != nil {
-			return err
-		}
-	}
-
-	if challType == core.SERVICE_CHALLENGE_TYPE_NAME {
-		// Challenge type is service.
-		// ServicePath must be relative.
-		if config.ServicePath != "" {
-			if err := validateGeneratedChallengeFile(challdir, config.ServicePath, "service_path", config.SetupScripts); err != nil {
-				return err
-			}
-		}
-	} else if strings.HasPrefix(challType, core.WEB_CHALLENGE_TYPE_NAME) {
-		// Challenge type is web.
-		if config.WebRoot == "" && config.DockerCtx == "" && config.DockerCompose == "" {
-			return errors.New("web root can not be empty for web challenges without custom dockerfile or docker-compose")
-		} else if config.WebRoot != "" {
-			if err := validateChallengeDir(challdir, config.WebRoot, "web_root"); err != nil {
-				return err
-			}
-		}
-	}
-
-	for _, script := range config.SetupScripts {
-		if err := validateChallengeFile(challdir, script, "setup_scripts"); err != nil {
-			return err
-		}
-	}
-
 	for _, env := range config.EnvironmentVars {
 		if !environmentKeyPattern.MatchString(env.Key) {
 			return fmt.Errorf("invalid environment variable key %q", env.Key)
 		}
 		if err := validateChallengeFile(challdir, env.Value, "environment variable value"); err != nil {
-			return err
-		}
-	}
-
-	if config.Entrypoint != "" {
-		if err := validateChallengeFile(challdir, config.Entrypoint, "entrypoint"); err != nil {
 			return err
 		}
 	}
@@ -566,7 +386,7 @@ func (config *ChallengeEnv) ExtractPorts() error {
 		if config.DefaultPort == 0 {
 			config.DefaultPort = config.Ports[0]
 			log.Warnf("default port is 0 for challenge with default port : %d", config.Ports[0])
-		} else if !utils.UInt32InList(config.DefaultPort, config.Ports) {
+		} else if !seen[config.DefaultPort] {
 			return fmt.Errorf("default port %d was not found in assigned ports", config.DefaultPort)
 		}
 	}
@@ -589,8 +409,16 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 	return nil
 }
 
-func (config *ChallengeEnv) LoadStagedComposePorts(dir string) error {
+func (config *ChallengeEnv) loadStagedComposePorts(dir string) error {
 	data, err := os.ReadFile(filepath.Join(dir, "compose-ports.json"))
+	if os.IsNotExist(err) {
+		// Older stages have no derived metadata. Recover only from staged
+		// inputs, never from the original (possibly changed) source tree.
+		if err := config.restoreLegacyComposePorts(dir); err != nil {
+			return fmt.Errorf("cannot restore legacy Compose stage: %w; restage the challenge from its source to regenerate compose-ports.json", err)
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -599,6 +427,33 @@ func (config *ChallengeEnv) LoadStagedComposePorts(dir string) error {
 		return err
 	}
 	return config.setComposePorts(portVariables)
+}
+
+func (config *ChallengeEnv) restoreLegacyComposePorts(dir string) error {
+	name := filepath.Base(filepath.Clean(dir))
+	if !IsValidChallengeName(name) {
+		return errors.New("invalid staged challenge directory name")
+	}
+	archive := filepath.Join(dir, name+".tar.gz")
+	if _, err := os.Lstat(archive); os.IsNotExist(err) {
+		return config.ExtractPortsCompose(dir)
+	} else if err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp("", "beast-legacy-compose-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	archive, err = utils.ResolvePathWithin(dir, name+".tar.gz")
+	if err != nil {
+		return err
+	}
+	context := filepath.Join(tmp, "context")
+	if err := utils.ExtractTarGzip(archive, context); err != nil {
+		return err
+	}
+	return config.ExtractPortsCompose(context)
 }
 
 func (config *ChallengeEnv) setComposePorts(portVariables []string) error {

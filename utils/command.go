@@ -42,6 +42,16 @@ func (output *boundedCommandOutput) String() string {
 	return output.buffer.String()
 }
 
+// ConfigureCommandProcess bounds pipe draining after exit/cancellation and, on
+// supported Unix platforms, kills the command's process group on cancellation.
+// Call this on a fresh exec.CommandContext before Start. Descendants that
+// deliberately leave the group are not covered; non-Unix systems kill only the
+// direct child and bound pipe draining with WaitDelay.
+func ConfigureCommandProcess(command *exec.Cmd) {
+	command.WaitDelay = time.Second
+	configureCommandProcess(command)
+}
+
 func RunCommand(timeout time.Duration, environment []string, name string, arguments ...string) (string, error) {
 	if timeout <= 0 {
 		return "", fmt.Errorf("command timeout must be positive")
@@ -49,6 +59,7 @@ func RunCommand(timeout time.Duration, environment []string, name string, argume
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, name, arguments...)
+	ConfigureCommandProcess(command)
 	if environment != nil {
 		command.Env = environment
 	}

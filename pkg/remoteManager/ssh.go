@@ -2,9 +2,11 @@ package remoteManager
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"net"
 	"regexp"
 	"sort"
 	"strings"
@@ -134,15 +136,19 @@ func runCommandOnServer(server config.AvailableServer, cmd string, timeout time.
 	if !server.Active {
 		return "", fmt.Errorf("server is inactive in config.toml")
 	}
-	client, err := CreateSSHClient(server)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	client, err := CreateSSHClientContext(ctx, server)
 	if err != nil {
-		return "", fmt.Errorf("failed to create session: %s", err)
-	}
-	session, err := client.NewSession()
-	if err != nil {
-		return "", fmt.Errorf("failed to create session: %s", err)
+		return "", fmt.Errorf("failed to create client: %w", err)
 	}
 	defer client.Close()
+	stopCancellation := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopCancellation()
+	session, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("failed to create session: %w", sshContextError(ctx, err))
+	}
 	defer session.Close()
 
 	output := &boundedCommandOutput{limit: maxRemoteCommandOutput}
@@ -152,19 +158,20 @@ func runCommandOnServer(server config.AvailableServer, cmd string, timeout time.
 	go func() {
 		done <- session.Run(cmd)
 	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	var commandErr error
 	select {
 	case commandErr = <-done:
-	case <-timer.C:
+	case <-ctx.Done():
 		_ = session.Close()
 		_ = client.Close()
-		return output.String(), fmt.Errorf("remote command timed out after %s", timeout)
+		return output.String(), fmt.Errorf("remote command attachment ended after %s (remote process may still be running): %w", timeout, ctx.Err())
 	}
 	outputText := output.String()
 	if output.exceeded {
 		return outputText, errRemoteOutputLimit
+	}
+	if ctx.Err() != nil {
+		return outputText, fmt.Errorf("remote command attachment ended (remote process may still be running): %w", ctx.Err())
 	}
 	if commandErr != nil {
 		exitStatus := -1
@@ -220,6 +227,16 @@ func RunArgsWithEnvOnServer(server config.AvailableServer, environment map[strin
 
 // Creates an SSH client to connect to the remote server.
 func CreateSSHClient(remoteServer config.AvailableServer) (*ssh.Client, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return CreateSSHClientContext(ctx, remoteServer)
+}
+
+// CreateSSHClientContext bounds TCP dialing and the entire SSH handshake.
+func CreateSSHClientContext(ctx context.Context, remoteServer config.AvailableServer) (*ssh.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !remoteServer.Active {
 		return nil, fmt.Errorf("server is inactive in config.toml")
 	}
@@ -245,9 +262,45 @@ func CreateSSHClient(remoteServer config.AvailableServer) (*ssh.Client, error) {
 		Timeout:         10 * time.Second,
 	}
 
-	client, err := ssh.Dial("tcp", fmt.Sprintf("%s:22", remoteServer.Host), config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to dial: %s", err)
+	return dialSSHContext(ctx, net.JoinHostPort(remoteServer.Host, "22"), config)
+}
+
+func sshContextError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return client, nil
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func dialSSHContext(ctx context.Context, address string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	connection, err := (&net.Dialer{Timeout: config.Timeout}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("dial SSH: %w", sshContextError(ctx, err))
+	}
+	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stopCancellation()
+	// A socket deadline also covers blocked handshake reads and writes.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := connection.SetDeadline(deadline); err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
+	}
+	sshConnection, channels, requests, err := ssh.NewClientConn(connection, address, config)
+	if err != nil {
+		_ = connection.Close()
+		return nil, fmt.Errorf("SSH handshake: %w", sshContextError(ctx, err))
+	}
+	if err := ctx.Err(); err != nil {
+		_ = sshConnection.Close()
+		return nil, err
+	}
+	if err := connection.SetDeadline(time.Time{}); err != nil {
+		_ = sshConnection.Close()
+		return nil, err
+	}
+	return ssh.NewClient(sshConnection, channels, requests), nil
 }

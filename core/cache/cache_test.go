@@ -26,6 +26,13 @@ func TestRedisCLIConnectionArgsIncludeTLS(t *testing.T) {
 	}
 }
 
+func TestRedisTLSConfigDisabled(t *testing.T) {
+	config, err := NewTLSConfig(false, "/missing-ca.pem", "redis.example.com", "redis.example.com")
+	if err != nil || config != nil {
+		t.Fatalf("disabled TLS config = %+v, error = %v, want nil, nil", config, err)
+	}
+}
+
 func TestRedisTLSConfigRequiresTLS12(t *testing.T) {
 	config, err := NewTLSConfig(true, "", "redis.example.com", "redis.example.com")
 	if err != nil {

@@ -118,8 +118,7 @@ type Compose struct {
 	Configs  interface{}                `yaml:"configs"`
 }
 
-var portRegex = regexp.MustCompile(`\$\{([^}]+)}`)
-var portVariableRegex = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+var portRegex = regexp.MustCompile(`^\$\{([A-Z_][A-Z0-9_]*)\}:([1-9][0-9]{0,4})(/(tcp|udp))?$`)
 
 func composeResourceIsExternal(value interface{}) bool {
 	switch external := value.(type) {
@@ -377,29 +376,18 @@ func ExtractPortsFromCompose(composeFile string) ([]string, error) {
 	seen := make(map[string]bool)
 	for _, service := range raw.Services {
 		for _, port := range service.Ports {
-			matches := portRegex.FindAllStringSubmatch(port, -1)
-
-			if len(matches) == 0 {
-				return nil, fmt.Errorf("port %s is not mapped using an env variable", port)
+			match := portRegex.FindStringSubmatch(port)
+			if match == nil {
+				return nil, fmt.Errorf("invalid port %q: expected ${VARIABLE}:containerPort", port)
 			}
-
-			for _, match := range matches {
-				varName := match[1]
-
-				/* Only ${PORT} is valid, ${PORT:-DEFAULT} should fail */
-				if strings.Contains(varName, ":-") {
-					return nil, fmt.Errorf("port variable ${%s} uses default value syntax (:-) which is not supported; use ${%s} instead",
-						varName, strings.SplitN(varName, ":-", 2)[0])
-				}
-				if !portVariableRegex.MatchString(varName) {
-					return nil, fmt.Errorf("invalid port variable name %q", varName)
-				}
-
-				if !seen[varName] {
-					seen[varName] = true
-					portVariables = append(portVariables, varName)
-				}
+			if _, err := strconv.ParseUint(match[2], 10, 16); err != nil {
+				return nil, fmt.Errorf("invalid container port %q", match[2])
 			}
+			if seen[match[1]] {
+				return nil, fmt.Errorf("duplicate port variable %q", match[1])
+			}
+			seen[match[1]] = true
+			portVariables = append(portVariables, match[1])
 		}
 	}
 

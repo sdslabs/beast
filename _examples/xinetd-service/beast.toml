@@ -20,10 +20,6 @@ points = 20
 
 
 [challenge.env]
-apt_deps = ["gcc", "socat"]
-setup_scripts = ["setup.sh"]
-xinetd_conf = "ctf.xinetd"
-service_path = "pwn"
 ports = [10003]
 default_port = 10003
 

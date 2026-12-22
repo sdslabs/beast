@@ -83,9 +83,29 @@ func TestAuthorizeClaimsRejectsExpiredToken(t *testing.T) {
 	}
 }
 
+func TestPasswordResetClaimsRequireGrantAndPurpose(t *testing.T) {
+	initializeTokenTest()
+	if _, err := GeneratePasswordResetJWT("alice", "admin", "", time.Minute); err == nil {
+		t.Fatal("generated a reset token without a grant")
+	}
+	for _, claims := range []CustomClaims{
+		{User: "alice", Role: "admin", TokenUse: PasswordResetTokenUse}, // legacy token
+		{User: "alice", Role: "admin", TokenUse: AccessTokenUse, ResetGrant: "grant-a"},
+	} {
+		claims.RegisteredClaims = jwt.RegisteredClaims{Issuer: ISSUER, ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))}
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(JWTSECRET))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := AuthorizePasswordResetClaims(token); err == nil {
+			t.Fatalf("accepted reset claims %+v", claims)
+		}
+	}
+}
+
 func TestPasswordResetTokenCannotAuthorizeAPIRequests(t *testing.T) {
 	initializeTokenTest()
-	token, err := GeneratePasswordResetJWT("alice", "admin", time.Minute)
+	token, err := GeneratePasswordResetJWT("alice", "admin", "verified-grant-a", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +116,7 @@ func TestPasswordResetTokenCannotAuthorizeAPIRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims.User != "alice" {
-		t.Fatalf("unexpected reset subject %q", claims.User)
+	if claims.User != "alice" || claims.ResetGrant != "verified-grant-a" {
+		t.Fatalf("unexpected reset claims %+v", claims)
 	}
 }
