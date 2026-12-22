@@ -77,6 +77,38 @@ func TestTarRejectsSymlinks(t *testing.T) {
 	}
 }
 
+func TestExtractTarGzipRestoresTraversableRoot(t *testing.T) {
+	for _, mode := range []os.FileMode{0700, 0777 | os.ModeSetuid | os.ModeSetgid} {
+		t.Run(mode.String(), func(t *testing.T) {
+			parent := t.TempDir()
+			source := filepath.Join(parent, "project")
+			if err := os.Mkdir(source, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(source, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "bind.txt"), []byte("public"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := Tar(source, parent, nil); err != nil {
+				t.Fatal(err)
+			}
+			destination := filepath.Join(parent, "extracted")
+			if err := ExtractTarGzip(filepath.Join(parent, "project.tar.gz"), destination); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode() != os.ModeDir|0755 {
+				t.Fatalf("unsafe or inaccessible root mode: %v", info.Mode())
+			}
+		})
+	}
+}
+
 func TestExtractTarGzipRejectsTraversal(t *testing.T) {
 	archivePath := filepath.Join(t.TempDir(), "unsafe.tar.gz")
 	file, err := os.Create(archivePath)
