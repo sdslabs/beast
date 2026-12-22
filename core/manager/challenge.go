@@ -3,6 +3,7 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -579,19 +580,14 @@ func AutoUpdate() {
 // Unstage a challenge based on the challenge name.
 // This simply removes the staging directory for the challenge from the staging area.
 func unstageChallenge(challengeName string) error {
+	if !config.IsValidChallengeName(challengeName) {
+		return fmt.Errorf("invalid challenge name %q", challengeName)
+	}
+	// Publication is independent of staging: a missing stage must not leave
+	// downloadable assets behind after purge.
+	publicDir := filepath.Join(core.BEAST_GLOBAL_DIR, "public-assets", challengeName)
 	challengeStagedDir := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName)
-	err := utils.ValidateDirExists(challengeStagedDir)
-	if err != nil {
-		log.Warnf("Challenge staging directory for challenge %s does not exist, continuing...", challengeName)
-		return nil
-	}
-
-	err = utils.RemoveDirRecursively(challengeStagedDir)
-	if err != nil {
-		return fmt.Errorf("error while removing staged directory : %s", err)
-	}
-
-	return nil
+	return errors.Join(os.RemoveAll(publicDir), os.RemoveAll(challengeStagedDir))
 }
 
 // Undeploy a challenge, remove the container for the challenge in question

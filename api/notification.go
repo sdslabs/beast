@@ -227,6 +227,8 @@ func streamNotification(c *gin.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
+	// Set by the server lifecycle; nil outside the managed server is safe.
+	shutdown, _ := c.Request.Context().Value(streamShutdownKey{}).(chan struct{})
 	welcome := false
 	c.Stream(func(w io.Writer) bool {
 		if !welcome {
@@ -245,6 +247,8 @@ func streamNotification(c *gin.Context) {
 			// Keeps connection open, prevents connection drop on cloud
 			c.SSEvent("ping", "keep-alive")
 			return true
+		case <-shutdown:
+			return false // Server draining; do not keep Shutdown waiting.
 		case <-c.Request.Context().Done():
 			return false // Client disconnected
 		}

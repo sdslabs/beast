@@ -195,6 +195,12 @@ func ExtractTarGzip(archivePath, destination string) error {
 			return fmt.Errorf("archive contains unsupported entry %q", header.Name)
 		}
 	}
+	// Keep the tree private until extraction succeeds, then allow ordinary
+	// unprivileged containers to traverse a project-root bind mount. Never
+	// inherit writable or special permission bits from an archive root header.
+	if err := os.Chmod(destination, 0755); err != nil {
+		return fmt.Errorf("restore archive root permissions: %w", err)
+	}
 	complete = true
 	return nil
 }

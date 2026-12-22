@@ -232,6 +232,12 @@ func challengeInfoHandler(c *gin.Context) {
 			previousTries = 0
 
 		}
+		metadata, err := challengeMetadata(challenge, totalSolves, solveStatus)
+		if err != nil {
+			log.Errorf("resolve challenge metadata for %s: %v", challenge.Name, err)
+			c.JSON(http.StatusServiceUnavailable, HTTPErrorResp{Error: "Challenge configuration is unavailable"})
+			return
+		}
 		ports := []uint32{}
 		if challenge.Instanced {
 			instance, err := cache.GetUserInstance(fmt.Sprint(user.ID), challenge.Name)
@@ -247,7 +253,7 @@ func challengeInfoHandler(c *gin.Context) {
 			}
 		}
 		challengeInfo := Challenge{
-			ChallengeMetadata: challengeMetadata(challenge, totalSolves, solveStatus),
+			ChallengeMetadata: metadata,
 			Description:       challenge.Description,
 			Hints:             hintInfos,
 			Category:          challenge.Type,
@@ -337,19 +343,32 @@ func challengesMetadataHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load challenge metadata"})
 		return
 	}
+	available, err := collectChallengeMetadata(user, challenges, database.GetChallengeSolveInfo)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load solve status"})
+		return
+	}
+	c.JSON(http.StatusOK, available)
+}
+
+func collectChallengeMetadata(user database.User, challenges []database.Challenge, solveInfo func(uint, uint) (uint16, bool, error)) ([]ChallengeMetadata, error) {
 	available := make([]ChallengeMetadata, 0, len(challenges))
 	for _, challenge := range challenges {
 		if !visibleChallenge(user, challenge) {
 			continue
 		}
-		solves, solved, err := database.GetChallengeSolveInfo(challenge.ID, user.ID)
+		solves, solved, err := solveInfo(challenge.ID, user.ID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Could not load solve status"})
-			return
+			return nil, err
 		}
-		available = append(available, challengeMetadata(challenge, solves, solved))
+		metadata, err := challengeMetadata(challenge, solves, solved)
+		if err != nil {
+			log.Errorf("omit unavailable challenge metadata for %s: %v", challenge.Name, err)
+			continue
+		}
+		available = append(available, metadata)
 	}
-	c.JSON(http.StatusOK, available)
+	return available, nil
 }
 
 // Returns available base images.
@@ -1457,7 +1476,21 @@ func visibleChallenge(user database.User, challenge database.Challenge) bool {
 	return challenge.Status == core.DEPLOY_STATUS["deployed"] || user.Role != core.USER_ROLES["contestant"]
 }
 
-func challengeMetadata(challenge database.Challenge, solves uint16, solved bool) ChallengeMetadata {
+func challengeMetadata(challenge database.Challenge, solves uint16, solved bool) (ChallengeMetadata, error) {
+	// Spawn reads the staged definition, not the database's historical effective
+	// lifetime. Use that same source for legacy rows as well as new deployments.
+	expiration := challenge.InstanceExpiration
+	if challenge.Instanced && challenge.Status == core.DEPLOY_STATUS["deployed"] {
+		path := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challenge.Name, core.CHALLENGE_CONFIG_FILE_NAME)
+		staged, err := config.LoadChallengeConfig(path)
+		if err != nil {
+			return ChallengeMetadata{}, err
+		}
+		expiration = staged.Challenge.Metadata.GetInstanceExpiration()
+	} else if challenge.Instanced {
+		metadata := config.ChallengeMetadata{InstanceExpiration: expiration}
+		expiration = metadata.GetInstanceExpiration()
+	}
 	tags := make([]string, len(challenge.Tags))
 	for i, tag := range challenge.Tags {
 		tags[i] = tag.TagName
@@ -1466,6 +1499,6 @@ func challengeMetadata(challenge database.Challenge, solves uint16, solved bool)
 		Name: challenge.Name, ChallId: challenge.ID, Tags: tags, CreatedAt: challenge.CreatedAt,
 		Points: challenge.Points, SolvesNumber: solves, SolveStatus: solved, Difficulty: challenge.Difficulty,
 		PreRequisite: challengeList(challenge.PreReqs), DeployedStatus: challenge.Status,
-		Instanced: challenge.Instanced, InstanceExpiration: challenge.InstanceExpiration,
-	}
+		Instanced: challenge.Instanced, InstanceExpiration: expiration,
+	}, nil
 }

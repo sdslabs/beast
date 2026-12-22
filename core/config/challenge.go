@@ -411,6 +411,14 @@ func (config *ChallengeEnv) ExtractPortsCompose(challdir string) error {
 
 func (config *ChallengeEnv) loadStagedComposePorts(dir string) error {
 	data, err := os.ReadFile(filepath.Join(dir, "compose-ports.json"))
+	if os.IsNotExist(err) {
+		// Older stages have no derived metadata. Recover only from staged
+		// inputs, never from the original (possibly changed) source tree.
+		if err := config.restoreLegacyComposePorts(dir); err != nil {
+			return fmt.Errorf("cannot restore legacy Compose stage: %w; restage the challenge from its source to regenerate compose-ports.json", err)
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -419,6 +427,33 @@ func (config *ChallengeEnv) loadStagedComposePorts(dir string) error {
 		return err
 	}
 	return config.setComposePorts(portVariables)
+}
+
+func (config *ChallengeEnv) restoreLegacyComposePorts(dir string) error {
+	name := filepath.Base(filepath.Clean(dir))
+	if !IsValidChallengeName(name) {
+		return errors.New("invalid staged challenge directory name")
+	}
+	archive := filepath.Join(dir, name+".tar.gz")
+	if _, err := os.Lstat(archive); os.IsNotExist(err) {
+		return config.ExtractPortsCompose(dir)
+	} else if err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp("", "beast-legacy-compose-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	archive, err = utils.ResolvePathWithin(dir, name+".tar.gz")
+	if err != nil {
+		return err
+	}
+	context := filepath.Join(tmp, "context")
+	if err := utils.ExtractTarGzip(archive, context); err != nil {
+		return err
+	}
+	return config.ExtractPortsCompose(context)
 }
 
 func (config *ChallengeEnv) setComposePorts(portVariables []string) error {

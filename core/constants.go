@@ -1,16 +1,101 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 var (
 	// BEAST_GLOBAL_DIR should always be used only on local deployment
-	BEAST_GLOBAL_DIR = filepath.Join(os.Getenv("HOME"), ".beast")
+	BEAST_GLOBAL_DIR = mustResolveBeastHome()
 	BEAST_TEMP_DIR   = filepath.Join(os.TempDir(), "beast")
 )
+
+// ResolveBeastHome follows setup.sh: a nonempty BEAST_HOME takes precedence,
+// otherwise use HOME/.beast. Paths are made absolute, resolving existing symlink
+// components before processing .., just like scripts/teardown.sh. Missing children
+// are allowed; shell-style variables and tildes in BEAST_HOME are literal.
+func ResolveBeastHome() (string, error) {
+	home := os.Getenv("BEAST_HOME")
+	if home == "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve Beast home: %w", err)
+		}
+		// Do not clean away .. before resolving symlinks in HOME either.
+		home = userHome + string(filepath.Separator) + ".beast"
+	}
+	resolved, err := resolveBeastHomePath(home)
+	if err != nil {
+		return "", fmt.Errorf("resolve Beast home %q: %w", home, err)
+	}
+	return resolved, nil
+}
+
+// Keep component ordering and the link limit aligned with teardown's canonical_path.
+func resolveBeastHomePath(pending string) (string, error) {
+	separator := string(filepath.Separator)
+	if !filepath.IsAbs(pending) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		pending = cwd + separator + pending
+	}
+	resolved := separator
+	links := 0
+	for pending != "" {
+		component, rest, _ := strings.Cut(pending, separator)
+		pending = rest
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		candidate := filepath.Join(resolved, component)
+		info, err := os.Lstat(candidate)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 40 {
+				return "", fmt.Errorf("too many symbolic links (limit 40)")
+			}
+			target, err := os.Readlink(candidate)
+			if err != nil {
+				return "", err
+			}
+			if filepath.IsAbs(target) {
+				resolved = separator
+			}
+			if pending != "" {
+				target += separator + pending
+			}
+			pending = target
+			continue
+		}
+		if err == nil && !info.IsDir() && pending != "" {
+			return "", fmt.Errorf("path component %q is not a directory", candidate)
+		}
+		resolved = candidate
+	}
+	return resolved, nil
+}
+
+func mustResolveBeastHome() string {
+	home, err := ResolveBeastHome()
+	if err != nil {
+		// Never silently fall back to a data directory in the working directory.
+		panic(err)
+	}
+	return home
+}
 
 const ( //names
 	BEAST_LOCAL_SERVER          string = "BEAST_LOCAL_SERVER"

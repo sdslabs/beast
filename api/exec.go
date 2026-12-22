@@ -28,9 +28,10 @@ const (
 )
 
 type ExecChallengeRequest struct {
-	Command        []string `json:"command"`
-	InstanceID     string   `json:"instance_id,omitempty"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+	Command    []string `json:"command"`
+	InstanceID string   `json:"instance_id,omitempty"`
+	// TimeoutSeconds bounds the output attachment, not command lifetime. The command may continue after timeout.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 type ExecChallengeResponse struct {
@@ -66,8 +67,20 @@ func (request *ExecChallengeRequest) validate() error {
 	return nil
 }
 
+func execErrorResponse(err error) (int, string) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, "container exec output attachment timed out; command may continue running"
+	}
+	var attachmentErr *cr.ExecAttachmentError
+	if errors.As(err, &attachmentErr) || errors.Is(err, context.Canceled) {
+		return http.StatusBadGateway, "container exec output attachment interrupted; command may continue running"
+	}
+	// Remote transports may lose confirmation after starting an exec too.
+	return http.StatusBadGateway, "container exec or output attachment failed; command may continue running"
+}
+
 func userCanExecChallenge(user database.User, challenge database.Challenge, maintainer bool) bool {
-	if user.Status != 0 {
+	if !auth.UserStatusAllowsAccess(user.Status) {
 		return false
 	}
 	if user.Role == core.USER_ROLES["admin"] {
@@ -80,6 +93,7 @@ func userCanExecChallenge(user database.User, challenge database.Challenge, main
 }
 
 // @Summary Execute an argument-vector command in an owned challenge container
+// @Description timeout_seconds limits only the exec output attachment. A timeout or attachment failure does not terminate the command; it may continue running in the container.
 // @Tags manage
 // @Accept json
 // @Produce json
@@ -89,6 +103,8 @@ func userCanExecChallenge(user database.User, challenge database.Challenge, main
 // @Success 200 {object} api.ExecChallengeResponse
 // @Failure 400 {object} api.HTTPErrorResp
 // @Failure 403 {object} api.HTTPErrorResp
+// @Failure 502 {object} api.HTTPErrorResp "Execution or attachment failed; command may continue running"
+// @Failure 504 {object} api.HTTPErrorResp "Output attachment timed out; command may continue running"
 // @Router /api/manage/challenge/{name}/exec [post]
 func execChallengeHandler(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxExecRequestBytes)
@@ -109,7 +125,7 @@ func execChallengeHandler(c *gin.Context) {
 		return
 	}
 	user, err := database.QueryFirstUserEntry("username", claims.User)
-	if err != nil || user.ID == 0 {
+	if err != nil || user.ID == 0 || user.Role != claims.Role {
 		c.JSON(http.StatusForbidden, HTTPErrorResp{Error: "user is not authorized for container execution"})
 		return
 	}
@@ -171,11 +187,8 @@ func execChallengeHandler(c *gin.Context) {
 		result, err = remoteManager.ExecContainerRemote(ctx, server, containerID, request.Command, cr.DefaultExecOutputLimit)
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			c.JSON(http.StatusGatewayTimeout, HTTPErrorResp{Error: "container command timed out"})
-		} else {
-			c.JSON(http.StatusBadGateway, HTTPErrorResp{Error: "container command failed to execute"})
-		}
+		status, message := execErrorResponse(err)
+		c.JSON(status, HTTPErrorResp{Error: message})
 		return
 	}
 	c.JSON(http.StatusOK, ExecChallengeResponse{

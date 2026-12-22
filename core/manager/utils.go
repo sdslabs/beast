@@ -2,6 +2,7 @@ package manager
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"github.com/sdslabs/beastv4/utils"
 
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -123,15 +126,24 @@ func getContextDirPath(dirPath string) (string, error) {
 }
 
 func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.BeastChallengeConfig, defaultauthorpassword string) error {
-	// Challenge is nil, which means the challenge entry does not exist
-	// So create a new challenge entry on the basis of the fields provided
-	// in the config file for the challenge.
-	if challEntry.Name == "" {
-		// For creating a new entry for the challenge first create an entry
-		// in the challenge table using the config file.
-		userEntry, err := database.QueryFirstUserEntry("email", config.Author.Email)
-		if err != nil {
-			return fmt.Errorf("error while querying user with email %s", config.Author.Email)
+	database.DBMux.Lock()
+	defer database.DBMux.Unlock()
+	var updated database.Challenge
+	err := database.Db.Transaction(func(tx *gorm.DB) error {
+		// Reload under the same row lock used by submission/configuration updates.
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("name = ?", config.Challenge.Metadata.Name).First(&updated).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		creating := errors.Is(err, gorm.ErrRecordNotFound)
+		if !creating && updated.Instanced != config.Challenge.Metadata.Instanced {
+			return fmt.Errorf("cannot change challenge instancing mode")
+		}
+		// Resolve and validate ownership for both creation and redeployment.
+		var userEntry database.User
+		err = tx.Where("email = ?", config.Author.Email).First(&userEntry).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("query author %s: %w", config.Author.Email, err)
 		}
 
 		tags := make([]*database.Tag, len(config.Challenge.Metadata.Tags))
@@ -140,7 +152,7 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			tags[i] = &database.Tag{
 				TagName: tag,
 			}
-			if err = database.QueryOrCreateTagEntry(tags[i]); err != nil {
+			if err = tx.FirstOrCreate(tags[i], database.Tag{TagName: tag}).Error; err != nil {
 				return fmt.Errorf("error while querying the tags for challenge(%s) : %v", config.Challenge.Metadata.Name, err)
 			}
 		}
@@ -148,11 +160,11 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 		users := make([]*database.User, len(config.Maintainers)+1)
 
 		for i, user := range config.Maintainers {
-			u, err := database.QueryFirstUserEntry("email", user.Email)
-			if err != nil {
-				return fmt.Errorf("error while querying user with email %s", user.Email)
+			var u database.User
+			if err := tx.Where("email = ?", user.Email).First(&u).Error; err != nil {
+				return fmt.Errorf("query maintainer %s: %w", user.Email, err)
 			}
-			if u.ID == 0 || u.Status != 0 || (u.Role != core.USER_ROLES["author"] && u.Role != core.USER_ROLES["maintainer"] && u.Role != core.USER_ROLES["admin"]) {
+			if u.ID == 0 || !auth.UserStatusAllowsAccess(u.Status) || (u.Role != core.USER_ROLES["author"] && u.Role != core.USER_ROLES["maintainer"] && u.Role != core.USER_ROLES["admin"]) {
 				return fmt.Errorf("maintainer %s is not an active manager account", user.Email)
 			}
 			users[i] = &u
@@ -172,14 +184,14 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 				AuthModel: authModel,
 				Email:     config.Author.Email,
 			}
-			err = database.CreateUserEntry(&newUser)
+			err = tx.Create(&newUser).Error
 			if err != nil {
 				return err
 			}
 			userEntry = newUser
 			log.Infof("Author with the email address %v is created", config.Author.Email)
 		} else {
-			if userEntry.Status != 0 || (userEntry.Role != core.USER_ROLES["author"] && userEntry.Role != core.USER_ROLES["admin"]) {
+			if !auth.UserStatusAllowsAccess(userEntry.Status) || (userEntry.Role != core.USER_ROLES["author"] && userEntry.Role != core.USER_ROLES["admin"]) {
 				return fmt.Errorf("author %s is not an active author account", userEntry.Email)
 			}
 			if config.Author.Name != "" && userEntry.Name != config.Author.Name {
@@ -203,7 +215,9 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			config.Challenge.Metadata.MinPoints = config.Challenge.Metadata.Points
 		}
 		availableServerHostname := core.LOCALHOST
-		if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
+		if !creating {
+			availableServerHostname = updated.ServerDeployed
+		} else if config.Challenge.Metadata.Type != core.STATIC_CHALLENGE_TYPE_NAME {
 			availableServer, serverErr := remoteManager.ServerQueue.GetNextAvailableInstance()
 			if serverErr == nil {
 				availableServerHostname = availableServer.Name
@@ -225,56 +239,102 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			deploymentType = core.DEPLOYMENT_TYPES["docker_compose"]
 		}
 
-		*challEntry = database.Challenge{
-			Name:               config.Challenge.Metadata.Name,
-			AuthorID:           userEntry.ID,
-			Format:             config.Challenge.Metadata.Type,
-			Status:             core.DEPLOY_STATUS["undeployed"],
-			MaxAttemptLimit:    config.Challenge.Metadata.MaxAttemptLimit,
-			PreReqs:            strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
-			DynamicFlag:        config.Challenge.Metadata.DynamicFlag,
-			Flag:               config.Challenge.Metadata.Flag,
-			Type:               config.Challenge.Metadata.Type,
-			Description:        config.Challenge.Metadata.Description,
-			Assets:             strings.Join(assetsURL, core.DELIMITER),
-			AdditionalLinks:    strings.Join(config.Challenge.Metadata.AdditionalLinks, core.DELIMITER),
-			Points:             config.Challenge.Metadata.Points,
-			MinPoints:          config.Challenge.Metadata.MinPoints,
-			MaxPoints:          config.Challenge.Metadata.MaxPoints,
-			Difficulty:         config.Challenge.Metadata.Difficulty,
-			ServerDeployed:     availableServerHostname,
-			DeploymentType:     deploymentType,
-			Instanced:          config.Challenge.Metadata.Instanced,
+		desired := database.Challenge{
+			Name:            config.Challenge.Metadata.Name,
+			AuthorID:        userEntry.ID,
+			Format:          config.Challenge.Metadata.Type,
+			Status:          core.DEPLOY_STATUS["undeployed"],
+			MaxAttemptLimit: config.Challenge.Metadata.MaxAttemptLimit,
+			PreReqs:         strings.Join(config.Challenge.Metadata.PreReqs, core.DELIMITER),
+			DynamicFlag:     config.Challenge.Metadata.DynamicFlag,
+			Flag:            config.Challenge.Metadata.Flag,
+			Type:            config.Challenge.Metadata.Type,
+			Description:     config.Challenge.Metadata.Description,
+			Assets:          strings.Join(assetsURL, core.DELIMITER),
+			AdditionalLinks: strings.Join(config.Challenge.Metadata.AdditionalLinks, core.DELIMITER),
+			Points:          config.Challenge.Metadata.Points,
+			MinPoints:       config.Challenge.Metadata.MinPoints,
+			MaxPoints:       config.Challenge.Metadata.MaxPoints,
+			Difficulty:      config.Challenge.Metadata.Difficulty,
+			ServerDeployed:  availableServerHostname,
+			DeploymentType:  deploymentType,
+			Instanced:       config.Challenge.Metadata.Instanced,
+			// Keep explicit-vs-default intent; zero resolves against the current
+			// global default, just as the staged configuration does at spawn.
 			InstanceExpiration: config.Challenge.Metadata.InstanceExpiration,
 		}
 
-		if challEntry.Instanced {
-			challEntry.InstanceExpiration = config.Challenge.Metadata.GetInstanceExpiration()
-		}
-		err = database.CreateChallengeEntry(challEntry)
-		if err != nil {
-			return fmt.Errorf("error while creating chall entry with config : %s : %v", err, challEntry)
+		if creating {
+			if err := tx.Create(&desired).Error; err != nil {
+				return err
+			}
+			updated = desired
+		} else {
+			// Redeploy is not a rescore: retain current points AND scoring bounds,
+			// runtime identity, deployment status, and all player history.
+			updates := map[string]interface{}{
+				"author_id": desired.AuthorID, "format": desired.Format, "type": desired.Type,
+				"max_attempt_limit": desired.MaxAttemptLimit, "pre_reqs": desired.PreReqs,
+				"dynamic_flag": desired.DynamicFlag, "flag": desired.Flag,
+				"description": desired.Description, "assets": desired.Assets,
+				"additional_links": desired.AdditionalLinks, "difficulty": desired.Difficulty,
+				"deployment_type": desired.DeploymentType, "instance_expiration": desired.InstanceExpiration,
+			}
+			if err := tx.Model(&updated).Omit(clause.Associations).Updates(updates).Error; err != nil {
+				return err
+			}
 		}
 
+		// Match hints by immutable text/price, not position. Never invalidate a
+		// purchase or change its historical charge. Removing/editing a purchased
+		// hint requires an explicit administrative migration, not redeployment.
+		var hints []database.Hint
+		if err := tx.Where("challenge_id = ?", updated.ID).Order("hint_id").Find(&hints).Error; err != nil {
+			return err
+		}
+		used := make(map[uint]bool)
 		for _, hint := range config.Challenge.Metadata.Hints {
-			hintEntry := database.Hint{
-				ChallengeID: challEntry.ID,
-				Points:      hint.Points,
-				Description: hint.Text,
+			matched := false
+			for _, old := range hints {
+				if !used[old.HintID] && old.Description == hint.Text && old.Points == hint.Points {
+					used[old.HintID], matched = true, true
+					break
+				}
 			}
-
-			err := database.CreateHintEntry(&hintEntry)
-			if err != nil {
-				return fmt.Errorf("error while creating hint entry: %v", err)
+			if !matched {
+				entry := database.Hint{ChallengeID: updated.ID, Points: hint.Points, Description: hint.Text}
+				if err := tx.Create(&entry).Error; err != nil {
+					return err
+				}
 			}
 		}
-
-		if err := database.SetChallengeRelations(challEntry, tags, users); err != nil {
-			return fmt.Errorf("set challenge relations: %w", err)
+		for _, hint := range hints {
+			if used[hint.HintID] {
+				continue
+			}
+			var purchases int64
+			if err := tx.Model(&database.UserHint{}).Where("hint_id = ?", hint.HintID).Count(&purchases).Error; err != nil {
+				return err
+			}
+			if purchases > 0 {
+				return fmt.Errorf("cannot remove or edit purchased hint %d", hint.HintID)
+			}
+			if err := tx.Delete(&hint).Error; err != nil {
+				return err
+			}
 		}
+		if err := tx.Model(&updated).Association("Tags").Replace(tags); err != nil {
+			return err
+		}
+		if err := tx.Model(&updated).Association("Users").Replace(users); err != nil {
+			return err
+		}
+		return tx.Preload("Tags").Preload("Ports").Preload("Users").First(&updated, updated.ID).Error
+	})
+	if err == nil {
+		*challEntry = updated
 	}
-
-	return nil
+	return err
 }
 
 // Takes and save the data to transaction table

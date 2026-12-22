@@ -18,6 +18,16 @@ import (
 
 func setupSubmissionTestDB(t *testing.T) func() {
 	t.Helper()
+	cleanup := setupIsolatedTestDB(t)
+	if err := Db.AutoMigrate(&Challenge{}, &Transaction{}, &Port{}, &Tag{}, &User{}, &UserChallenges{}, &ChallengeMaintainer{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}); err != nil {
+		cleanup()
+		t.Fatalf("auto migrate: %v", err)
+	}
+	return cleanup
+}
+
+func setupIsolatedTestDB(t *testing.T) func() {
+	t.Helper()
 
 	dsn := os.Getenv("BEAST_TEST_PG_DSN")
 	if dsn == "" {
@@ -51,10 +61,6 @@ func setupSubmissionTestDB(t *testing.T) func() {
 	previousMux := DBMux
 	Db = testDB
 	DBMux = &sync.RWMutex{}
-
-	if err := Db.AutoMigrate(&Challenge{}, &Transaction{}, &Port{}, &Tag{}, &User{}, &UserChallenges{}, &ChallengeMaintainer{}, &DynamicFlag{}, &DynamicFlagClaim{}, &DynamicScoreDirty{}); err != nil {
-		t.Fatalf("auto migrate: %v", err)
-	}
 
 	return func() {
 		Db = previousDB

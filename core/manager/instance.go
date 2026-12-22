@@ -102,6 +102,9 @@ func SpawnInstance(challengeName, userID, username string) (*cache.Instance, err
 		ServerDeployed: serverDeployed,
 	}
 
+	// Publish can commit even when its reply is lost. Rollback must not replace
+	// that instance's metadata or acknowledge away its user lease.
+	runtime.cleanupID = uuid.NewString()
 	if err := reservation.Publish(instance, ttl); err != nil {
 		return nil, errors.Join(fmt.Errorf("publish instance: %w", err), runtime.remove())
 	}
@@ -118,6 +121,8 @@ func KillInstance(instanceID string) error {
 		return fmt.Errorf("instance not found: %w", err)
 	}
 
+	// Release only ports still indexed to this owner. Replaying instance.Port
+	// after a metadata-deletion failure could free ports already reassigned.
 	runtime := challengeRuntime{host: instance.ServerDeployed, id: instance.ContainerID, owner: instance.PortOwnerID(), kind: instance.DeploymentType}
 	if err := runtime.remove(); err != nil {
 		return fmt.Errorf("kill instance %s: %w", instanceID, err)

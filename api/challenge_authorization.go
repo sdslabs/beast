@@ -23,7 +23,7 @@ func authenticatedManager(c *gin.Context) (database.User, bool) {
 		return database.User{}, false
 	}
 	user, err := database.QueryFirstUserEntry("username", claims.User)
-	if err != nil || user.ID == 0 || user.Status != 0 {
+	if err != nil || user.ID == 0 || !auth.UserStatusAllowsAccess(user.Status) || user.Role != claims.Role {
 		c.AbortWithStatusJSON(http.StatusForbidden, HTTPErrorResp{Error: "challenge management access denied"})
 		return database.User{}, false
 	}

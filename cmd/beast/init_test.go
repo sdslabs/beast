@@ -16,7 +16,7 @@ func TestBeastRedisACLRulesUseExplicitCommands(t *testing.T) {
 	if slices.Contains(rules, "+@all") {
 		t.Fatalf("ACL rules grant every Redis command: %v", rules)
 	}
-	for _, command := range []string{"+eval", "+incr", "+pexpire", "+config|get"} {
+	for _, command := range []string{"+eval", "+incr", "+pexpire", "+config|get", "+lrange"} {
 		if !slices.Contains(rules, command) {
 			t.Errorf("ACL rules omit %s", command)
 		}

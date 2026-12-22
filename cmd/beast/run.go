@@ -18,7 +18,6 @@ import (
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/pkg/remoteManager"
-	"github.com/sdslabs/beastv4/pkg/sse"
 	"github.com/sdslabs/beastv4/utils"
 
 	"github.com/sdslabs/beastv4/api"
@@ -198,10 +197,6 @@ func saveLeaderboardCache() {
 	}
 }
 
-func stopSseNotificationHub() {
-	sse.Shutdown()
-}
-
 // NOTE: Why this function is not in 'core/utils/cleanup.go'
 // 1. 'database', 'manager' and 'remoteManager' depend on utils so moving these inside utils will create cycle dependencies.
 // 2. 'core/utils/cleanup.go' contains functions to clean up challenges, while this function does a more broad cleanup.
@@ -211,7 +206,6 @@ func cleanup() {
 
 	stopApiScheduler()
 	stopWorkerQueue()
-	stopSseNotificationHub()
 
 	stopRemoteManagers()
 
@@ -265,6 +259,8 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		// The API stops streams, drains/joins handlers and joins background
+		// workers before returning; only then may cleanup close dependencies.
 		err = api.RunBeastApiServer(ctx, Port, defaultAuthorPassword, AutoDeploy, HealthProbe, PeriodicSync, NoCache)
 		if ctx.Err() != nil {
 			log.Infoln("Shutdown signal received.")
