@@ -126,7 +126,6 @@ var DEPLOY_STATUS = map[string]string{
 	"deploying":  "Deploying",
 	"deployed":   "Deployed",
 	"building":   "Building",
-	"queued":     "Queued",
 }
 
 var DEPLOYMENT_TYPES = map[string]string{

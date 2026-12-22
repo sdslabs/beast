@@ -13,6 +13,12 @@ func CheckTime() (error, int) {
 		return err, -1
 	}
 
+	if competitionInfo.StartingTime == "" && competitionInfo.EndingTime == "" && competitionInfo.TimeZone == "" {
+		if err := competitionInfo.Validate(); err != nil {
+			return err, -1
+		}
+		return nil, 1
+	}
 	st, et, err := competitionInfo.ParseWindow()
 	if err != nil {
 		return err, -1

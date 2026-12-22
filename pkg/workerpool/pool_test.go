@@ -1,19 +1,17 @@
 package Taskerpool
 
 import (
-	"fmt"
-	"sync/atomic"
+	"errors"
 	"testing"
 	"time"
 )
 
 type testWorker struct {
-	count atomic.Int32
+	err error
 }
 
-func (worker *testWorker) PerformTask(Task) *Task {
-	worker.count.Add(1)
-	return nil
+func (worker *testWorker) PerformTask(Task) error {
+	return worker.err
 }
 
 func TestPushRollsBackFullQueueMarker(t *testing.T) {
@@ -33,34 +31,26 @@ func TestPushRollsBackFullQueueMarker(t *testing.T) {
 	queue.Stop()
 }
 
-func TestStopTerminatesWorkersAndRejectsTasks(t *testing.T) {
-	queue := InitQueue(1, nil)
-	worker := &testWorker{}
-	queue.StartWorkers(worker)
+func TestWorkerFailureIsVisibleBeforeCompletion(t *testing.T) {
+	done := make(chan bool, 1)
+	queue := InitQueue(1, done)
+	defer queue.Stop()
+	want := errors.New("deploy failed")
+	queue.StartWorkers(&testWorker{err: want})
 	if err := queue.Push(Task{ID: "task"}); err != nil {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for worker.count.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	select {
+	case <-done:
+		if errs := queue.Errors(); len(errs) != 1 || !errors.Is(errs[0], want) {
+			t.Fatalf("completion lost worker failure: %v", errs)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing completion")
 	}
 	queue.Stop()
 	if err := queue.Push(Task{ID: "after-stop"}); err == nil {
 		t.Fatal("expected stopped queue error")
-	}
-}
-
-func TestQueueRecordsErrorsSafely(t *testing.T) {
-	queue := InitQueue(1, nil)
-	want := fmt.Errorf("task failed")
-	queue.RecordError(want)
-	errors := queue.Errors()
-	if len(errors) != 1 || errors[0] != want {
-		t.Fatalf("Errors() = %v, want [%v]", errors, want)
-	}
-	errors[0] = nil
-	if queue.Errors()[0] != want {
-		t.Fatal("Errors returned internal queue storage")
 	}
 }

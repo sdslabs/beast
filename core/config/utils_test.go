@@ -231,7 +231,7 @@ func TestChallengeEnvRejectsInvalidPortsAndEnvironmentKeys(t *testing.T) {
 	defer func() { Cfg = previous }()
 	env := ChallengeEnv{
 		Ports:           []uint32{8080},
-		RunCmd:          "true",
+		DockerCtx:       "value",
 		EnvironmentVars: []EnvironmentVar{{Key: "BAD-NAME", Value: "value"}},
 	}
 	if err := env.ValidateRequiredFields("bare", dir); err == nil || !strings.Contains(err.Error(), "environment variable key") {
@@ -261,13 +261,6 @@ func TestChallengeAssetsStayInsideStaticRoot(t *testing.T) {
 	metadata := ChallengeMetadata{Assets: []string{"../../secret"}}
 	if err := metadata.ValidateAssets(challenge, "static"); err == nil || !strings.Contains(err.Error(), "escapes root") {
 		t.Fatalf("expected escaping asset error, got %v", err)
-	}
-}
-
-func TestGetDefaultPortHonorsConfiguredPort(t *testing.T) {
-	env := ChallengeEnv{Ports: []uint32{8080, 9000}, DefaultPort: 9000}
-	if got := env.GetDefaultPort(); got != 9000 {
-		t.Fatalf("GetDefaultPort() = %d, want 9000", got)
 	}
 }
 

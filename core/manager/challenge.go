@@ -3,12 +3,10 @@ package manager
 import (
 	"errors"
 	"fmt"
-	"github.com/sdslabs/beastv4/core/cache"
 	"path/filepath"
 	"strings"
 
 	containerType "github.com/docker/docker/api/types"
-	_ "github.com/jinzhu/gorm/dialects/sqlite"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
@@ -26,7 +24,6 @@ type TaskInfo struct {
 	ChallDir   string
 	SkipStage  bool
 	SkipCommit bool
-	Purge      bool
 	NoCache    bool
 }
 
@@ -76,60 +73,29 @@ func CommitChallengeContainer(challName string) error {
 	return nil
 }
 
-// This function is used by the worker nodes or goroutines to perform the task which is pushed in the queue by the beast manager
-func (worker *Worker) PerformTask(w wpool.Task) *wpool.Task {
+func (*Worker) PerformTask(w wpool.Task) error {
 	info := w.Info.(TaskInfo)
 	switch info.Action {
-	case core.MANAGE_ACTION_DEPLOY:
-		if err := StartDeployPipeline(info.ChallDir, info.SkipStage, info.SkipCommit, info.NoCache); err != nil {
-			log.Errorf("Error while deploying challenge(%s): %s", w.ID, err)
-			Q.RecordError(fmt.Errorf("deploy %s: %w", w.ID, err))
-		}
-
-	case core.MANAGE_ACTION_UNDEPLOY:
-		err := StartUndeployChallenge(w.ID, false)
-		if err != nil {
-			log.Errorf("Error while undeplying challenge(%s): %s", w.ID, err.Error())
-			Q.RecordError(fmt.Errorf("undeploy %s: %w", w.ID, err))
-		}
-
+	case core.MANAGE_ACTION_UNDEPLOY, core.MANAGE_ACTION_PURGE:
+		return StartUndeployChallenge(w.ID, info.Action == core.MANAGE_ACTION_PURGE)
 	case core.MANAGE_ACTION_REDEPLOY:
-		err := StartUndeployChallenge(w.ID, true)
-		if err != nil {
-			log.Errorf("Error while redeplying challenge(%s): %s", w.ID, err.Error())
-			Q.RecordError(fmt.Errorf("redeploy %s: %w", w.ID, err))
-			return nil
+		// Keep the same queue slot and preserve solves, points and challenge ID.
+		if err := StartUndeployChallenge(w.ID, false); err != nil {
+			return err
 		}
-		work, err := GetDeployWork(w.ID)
-		if err != nil {
-			log.Error(err)
-			Q.RecordError(fmt.Errorf("prepare redeploy %s: %w", w.ID, err))
-			return nil
+		if dir := coreUtils.GetChallengeDir(w.ID); dir != "" {
+			return StartDeployPipeline(dir, false, false, config.NoCache)
 		}
-		return work
-
-	case core.MANAGE_ACTION_PURGE:
-		err := StartUndeployChallenge(w.ID, true)
+		staged, err := GetDeployWork(w.ID)
 		if err != nil {
-			log.Errorf("Error while purging challenge(%s): %s", w.ID, err.Error())
-			Q.RecordError(fmt.Errorf("purge %s: %w", w.ID, err))
+			return err
 		}
-
+		info = staged.Info.(TaskInfo)
+	case core.MANAGE_ACTION_DEPLOY:
 	default:
-		chall, err := database.QueryFirstChallengeEntry("name", w.ID)
-		if err != nil {
-			log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-			Q.RecordError(fmt.Errorf("query challenge %s: %w", w.ID, err))
-		}
-
-		if chall.Name != "" {
-			database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
-			log.Errorf("The action(%s) specified for challenge : %s does not exist", info.Action, w.ID)
-			Q.RecordError(fmt.Errorf("action %s does not exist", info.Action))
-		}
+		return fmt.Errorf("unknown challenge action %q", info.Action)
 	}
-
-	return nil
+	return StartDeployPipeline(info.ChallDir, info.SkipStage, info.SkipCommit, info.NoCache)
 }
 
 // Main function which starts the deploy of a challenge provided
@@ -154,8 +120,6 @@ func DeployChallengePipeline(challengeDir string) error {
 		SkipCommit: false,
 		NoCache:    false,
 	}
-
-	//TODO: add status queued
 
 	return Q.Push(wpool.Task{
 		ID:   challengeName,
@@ -183,9 +147,8 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 
 	// Check if a container for the challenge is already deployed.
 
-	if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
+	if challenge.Instanced || challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
 		if challenge.Status == core.DEPLOY_STATUS["deployed"] {
-			log.Debugf("Found an already deployed docker-compose challenge: %s", challengeName)
 			return nil, fmt.Errorf("challenge already deployed")
 		}
 	} else if challenge.ContainerId != "" {
@@ -637,6 +600,9 @@ func unstageChallenge(challengeName string) error {
 // This function returns a error if the challenge was not found or if
 // an error happened while removing the challenge instance.
 func undeployChallenge(challengeName string, purge bool) error {
+	lock := lifecycleLock(challengeName)
+	lock.Lock()
+	defer lock.Unlock()
 	log.Infof("Got request to Undeploy challenge : %s", challengeName)
 
 	challenge, err := database.QueryFirstChallengeEntry("name", challengeName)
@@ -654,72 +620,11 @@ func undeployChallenge(challengeName string, purge bool) error {
 		if err := KillChallengeInstances(challengeName); err != nil {
 			return fmt.Errorf("stop instances before undeploying %s: %w", challengeName, err)
 		}
-	} else {
-		if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			log.Debugf("Detected Docker Compose deployment for challenge %s", challengeName)
-
-			composeProjectName := utils.ProjectNameNotInstanced(challengeName)
-			if config.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-				if !purge {
-					err = cr.ComposeDownProject(composeProjectName)
-				} else {
-					err = cr.ComposePurgeProject(composeProjectName)
-				}
-			} else {
-				server := config.Cfg.AvailableServers[challenge.ServerDeployed]
-
-				if !purge {
-					err = remoteManager.ComposeDownProjectRemote(composeProjectName, server)
-				} else {
-					err = remoteManager.ComposePurgeProjectRemote(composeProjectName, server)
-				}
-			}
-			if err != nil {
-				log.Errorf("Error while removing challenge instance : %s", err)
-				return fmt.Errorf("error while removing challenge instance : %s", err)
-			}
-		} else {
-			// If a existing container ID is not found make sure that you atleast
-			// set the deploy status to undeployed. This earlier caused problem since if a challenge
-			// was in staging state(and deployed is cancled) then we can neither deploy new
-			// version nor we can undeploy the existing version(since it does not exist)
-			// So this....
-			if challenge.ContainerId == "" {
-				log.Warnf("No instance of challenge(%s) deployed", challengeName)
-			} else {
-				log.Debug("Removing challenge instance for ", challengeName)
-				if config.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
-					err = cr.StopAndRemoveContainer(challenge.ContainerId)
-				} else {
-					server := config.Cfg.AvailableServers[challenge.ServerDeployed]
-					err = remoteManager.StopAndRemoveContainerRemote(challenge.ContainerId, server)
-				}
-				if err != nil {
-					// This should not return from here, this should assume that
-					// the container instance does not exist and hence should update the database
-					// with the container ID.
-					p := fmt.Errorf("error while removing challenge instance : %s", err)
-					log.Error(p.Error())
-				}
-			}
-		}
-
-		portOwner := challenge.ContainerId
-		if challenge.DeploymentType == core.DEPLOYMENT_TYPES["docker_compose"] {
-			portOwner = utils.ProjectNameNotInstanced(challengeName)
-		}
-
-		err = cache.FreeContainerPortsOnHost(challenge.ServerDeployed, portOwner)
-		if err != nil {
-			return fmt.Errorf("error while freeing ports for container %s on host %s: %s", portOwner, challenge.ServerDeployed, err)
-		}
+	} else if err := coreUtils.StopSharedRuntime(&challenge, purge); err != nil {
+		return fmt.Errorf("stop shared runtime: %w", err)
 	}
 
-	err = database.UpdateChallenge(&challenge, map[string]interface{}{
-		"status":      core.DEPLOY_STATUS["undeployed"],
-		"ContainerId": "",
-	})
-
+	err = database.RecordDeployment(&challenge, "", challenge.DeploymentType, nil)
 	if err != nil {
 		log.Error(err)
 		return fmt.Errorf("error while updating the challenge : %s", err)
@@ -730,16 +635,10 @@ func undeployChallenge(challengeName string, purge bool) error {
 	// If purge is true then first cleanup the challenge image and container
 	// and then remove the challenge from the staging directory.
 	if purge {
-		configFile := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, core.CHALLENGE_CONFIG_FILE_NAME)
-		cfg, loadErr := config.LoadChallengeConfig(configFile)
-		err = loadErr
-		if err != nil {
-			return err
-		}
-
-		err = coreUtils.CleanupChallengeIfExist(cfg)
-		if err != nil {
-			return fmt.Errorf("error while cleaning up the challenge: %s", err)
+		if challenge.ImageId != "" {
+			if err := coreUtils.CleanupChallengeImage(&challenge); err != nil {
+				return err
+			}
 		}
 
 		log.Infof("Purging the challenge : %s", challenge.Name)
@@ -808,65 +707,16 @@ func DeployChallenge(challengeName string) error {
 		return err
 	}
 
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
 	return Q.Push(*w)
 }
 
-func UndeployChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
+func queueChallenge(name, action string) error {
+	if _, err := database.QueryFirstChallengeEntry("name", name); err != nil {
 		return err
 	}
-
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_UNDEPLOY},
-		ID:   challengeName,
-	})
+	return Q.Push(wpool.Task{ID: name, Info: TaskInfo{Action: action}})
 }
 
-func PurgeChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_PURGE},
-		ID:   challengeName,
-	})
-}
-
-func RedeployChallenge(challengeName string) error {
-
-	chall, err := database.QueryFirstChallengeEntry("name", challengeName)
-	if err != nil {
-		log.Errorf("DB_ACCESS_ERROR : %s", err.Error())
-		return err
-	}
-	if chall.Name != "" {
-		database.UpdateChallenge(&chall, map[string]interface{}{"status": core.DEPLOY_STATUS["queued"]})
-	}
-
-	return Q.Push(wpool.Task{
-		Info: TaskInfo{Action: core.MANAGE_ACTION_REDEPLOY},
-		ID:   challengeName,
-	})
-}
+func UndeployChallenge(name string) error { return queueChallenge(name, core.MANAGE_ACTION_UNDEPLOY) }
+func PurgeChallenge(name string) error    { return queueChallenge(name, core.MANAGE_ACTION_PURGE) }
+func RedeployChallenge(name string) error { return queueChallenge(name, core.MANAGE_ACTION_REDEPLOY) }

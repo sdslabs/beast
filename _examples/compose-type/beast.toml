@@ -12,4 +12,3 @@ points = 200
 [challenge.env]
 docker_compose = "docker-compose.yml"
 default_port_var = "APP_PORT"
-web_root = "challenge"

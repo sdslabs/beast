@@ -4,11 +4,11 @@ These directories demonstrate Beast challenge formats. They contain public test 
 
 - `static-chall`: static-only content.
 - `service`, `xinetd-service`: service challenges.
-- `web-php`, `web-php-mysql`: generated web challenges.
+- `web-php`, `web-php-mysql`: PHP with and without a database.
 - `bare-docker`: custom Dockerfile.
 - `compose-type`: constrained Compose deployment.
 - `instanced-service`, `instanced-compose`: per-user instances.
-- `simple`: generated bare environment.
+- `simple`: Dockerfile-based bare environment.
 
 Validate before deployment:
 

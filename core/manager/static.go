@@ -110,36 +110,28 @@ func UndeployStaticContentContainer() error {
 	return nil
 }
 
-// Deploy a static challenge
-func DeployStaticChallenge(challConf *cfg.BeastChallengeConfig, challenge *database.Challenge, challengeDir string) {
-	log.Infof("Starting static challenge deploy pipeline")
-	challengeStagingRoot := filepath.Join(core.BEAST_GLOBAL_DIR, core.BEAST_STAGING_DIR, challConf.Challenge.Metadata.Name)
-	// challengeStagingDir := filepath.Join(challengeStagingRoot, core.BEAST_STATIC_FOLDER)
-
-	// Check if the challenge is already in staged state
-	// Remove the already staged challenge and then copy the new files.
-	err := utils.ValidateDirExists(challengeStagingRoot)
-	if err == nil {
-		err = utils.RemoveDirRecursively(challengeStagingRoot)
+// stageAssets builds the only tree mounted by the public file server.
+func stageAssets(src, stage string, challenge cfg.Challenge) error {
+	dst := filepath.Join(stage, core.BEAST_STATIC_FOLDER)
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	root := filepath.Join(src, challenge.Env.StaticContentDir)
+	for _, name := range challenge.Metadata.Assets {
+		source, err := utils.ResolvePathWithin(root, name)
 		if err != nil {
-			log.Errorf("Error while cleaning already staged static challenge %s : %s", challConf.Challenge.Metadata.Name, err)
-			return
+			return err
+		}
+		target := filepath.Join(dst, name)
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		if err := utils.CopyFile(source, target); err != nil {
+			return err
+		}
+		if err := os.Chmod(target, 0644); err != nil {
+			return err
 		}
 	}
-
-	err = utils.CopyDirectory(challengeDir, challengeStagingRoot)
-	if err != nil {
-		log.Errorf("Error while copying to the staging directory: %s", err)
-	} else {
-		log.Infof("Challenge %s has been deployed as a static challenge", challConf.Challenge.Metadata.Name)
-
-		database.UpdateChallenge(challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["deployed"]})
-
-		// configFile := filepath.Join(challengeStaticDir, core.CHALLENGE_CONFIG_FILE_NAME)
-		// err = os.Rename(configFile, filepath.Join(challengeStagingRoot, core.CHALLENGE_CONFIG_FILE_NAME))
-		// if err != nil {
-		// 	log.Errorf("Error while removing challenge config file: %s", err)
-		// }
-
-	}
+	return nil
 }

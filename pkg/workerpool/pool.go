@@ -42,7 +42,7 @@ type Task struct {
 }
 
 type Worker interface {
-	PerformTask(Task) *Task
+	PerformTask(Task) error
 }
 
 func (q *Queue) Push(w Task) error {
@@ -102,13 +102,10 @@ func (q *Queue) startConcurrentWorker(i int, worker Worker) {
 		case <-q.stopChannel:
 			return
 		case w := <-q.TaskQueue:
-			newTask := worker.PerformTask(w)
-
-			q.Pop(w.ID)
-
-			if newTask != nil {
-				_ = q.Push(*newTask)
+			if err := worker.PerformTask(w); err != nil {
+				q.RecordError(fmt.Errorf("challenge %s: %w", w.ID, err))
 			}
+			q.Pop(w.ID)
 		}
 	}
 }

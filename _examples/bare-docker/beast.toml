@@ -3,7 +3,7 @@ name = "fristonio"
 email = "contact+fristonio@sdslabs.co.in"
 
 [challenge.metadata]
-name = "docker-type"
+name = "bare-docker"
 flag = "FLAG{r3GEx_i5_3vi1!!}"
 type = "bare"
 points = 200

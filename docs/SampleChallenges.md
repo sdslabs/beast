@@ -3,8 +3,8 @@
 The maintained examples live in `_examples/`:
 
 - `static-chall`: shared static service.
-- `service` and `xinetd-service`: generated/custom xinetd services.
-- `web-php` and `web-php-mysql`: generated web environments.
+- `service` and `xinetd-service`: Dockerfiles using socat and xinetd.
+- `web-php` and `web-php-mysql`: standalone PHP and a PHP/MySQL Compose project.
 - `bare-docker`: custom Dockerfile challenge.
 - `compose-type`: constrained multi-service Compose challenge.
 - `instanced-service` and `instanced-compose`: per-user runtime instances.

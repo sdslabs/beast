@@ -3,53 +3,33 @@ package utils
 import (
 	"archive/tar"
 	"compress/gzip"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
 )
 
-type Compression int
-
 const (
-	Gzip                     Compression = 1
-	maxExtractedArchiveFiles             = 10000
-	maxExtractedArchiveBytes             = int64(1 << 30)
+	maxExtractedArchiveFiles = 10000
+	maxExtractedArchiveBytes = int64(1 << 30)
 )
 
-// Tar the provided context directory into the destination directory, additionalCtx is the context
-// of one or more file which is to be added to the tar file
-//
-// In this function the contextDir is the absolute path of the directory to be compressed
-// to the tar archive.
-// DestincationDir is the directory to put the obtained tar file into.
-func Tar(contextDir string, compression Compression, destinationDir string, additionalCtx map[string]string, subDirToSkip []string) error {
-	e := ValidateDirExists(contextDir)
-	if e != nil {
-		return e
+// Tar writes the complete build context once, preserving relative filenames.
+func Tar(contextDir, destinationDir string, subDirToSkip []string) error {
+	if err := ValidateDirExists(contextDir); err != nil {
+		return err
 	}
-
-	if compression != Gzip {
-		return errors.New("only Gzipped compression is available")
-	}
-
 	outFile := fmt.Sprintf("%s.tar.gz", filepath.Base(contextDir))
 	target := filepath.Join(destinationDir, outFile)
 
-	err := ValidateFileExists(target)
-	if err == nil {
-		log.Warnf("The tar target you are trying to create already exists(%s), overriding", target)
-		remErr := os.Remove(target)
-		if remErr != nil {
-			return errors.New("error while removing existing tar")
-		}
+	if err := RemoveFileIfExists(target); err != nil {
+		return err
 	}
-
-	targetFile, err := os.Create(target)
+	targetFile, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("error while creating tar :: %s", target)
 	}
@@ -61,30 +41,15 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 	}()
 	defer targetFile.Close()
 
-	// Create a Gzipped tar file writer from the file we just opened
-	var tarFile io.WriteCloser = targetFile
-	fileWriter := gzip.NewWriter(tarFile)
+	fileWriter := gzip.NewWriter(targetFile)
 	tarFileWriter := tar.NewWriter(fileWriter)
-	defer fileWriter.Close()
-	defer tarFileWriter.Close()
-
-	dirToSkip := func(dir string) bool {
-		for _, d := range subDirToSkip {
-			if dir == d {
-				return true
-			}
-		}
-		return false
-	}
-
-	entries := make(map[string]os.FileInfo)
 	err = filepath.Walk(contextDir,
 		func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
 
-			if info.IsDir() && dirToSkip(path) {
+			if info.IsDir() && slices.Contains(subDirToSkip, path) {
 				log.Debugf("skipping a dir without errors: %s", info.Name())
 				return filepath.SkipDir
 			}
@@ -102,7 +67,6 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 				return fmt.Errorf("resolve archive path: %w", err)
 			}
 			header.Name = filepath.ToSlash(relativePath)
-			entries[header.Name] = info
 
 			if err := tarFileWriter.WriteHeader(header); err != nil {
 				return err
@@ -125,50 +89,6 @@ func Tar(contextDir string, compression Compression, destinationDir string, addi
 	if err != nil {
 		return fmt.Errorf("walk archive context: %w", err)
 	}
-	// A standard Compose file is already present in the walked context.
-	for fileName, filePath := range additionalCtx {
-		fileInfo, err := CheckPathValid(filePath)
-		if err != nil || !fileInfo.Mode().IsRegular() {
-			return fmt.Errorf("invalid additional archive file %s", filePath)
-		}
-
-		header, err := tar.FileInfoHeader(fileInfo, fileInfo.Name())
-		if err != nil {
-			return fmt.Errorf("create archive header for %s: %w", filePath, err)
-		}
-
-		cleanName := filepath.Clean(fileName)
-		if cleanName == "." || filepath.IsAbs(cleanName) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("invalid additional archive name %q", fileName)
-		}
-		header.Name = filepath.ToSlash(cleanName)
-		if existing, ok := entries[header.Name]; ok {
-			if os.SameFile(existing, fileInfo) {
-				continue
-			}
-			return fmt.Errorf("conflicting archive entry %q", header.Name)
-		}
-		entries[header.Name] = fileInfo
-
-		if err := tarFileWriter.WriteHeader(header); err != nil {
-			return fmt.Errorf("write archive header for %s: %w", filePath, err)
-		}
-
-		curFile, err := os.Open(filePath)
-		if err != nil {
-			return fmt.Errorf("open additional archive file %s: %w", filePath, err)
-		}
-
-		_, err = io.Copy(tarFileWriter, curFile)
-		closeErr := curFile.Close()
-		if err != nil {
-			return fmt.Errorf("write additional archive file %s: %w", filePath, err)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close additional archive file %s: %w", filePath, closeErr)
-		}
-	}
-
 	if err := tarFileWriter.Close(); err != nil {
 		return fmt.Errorf("finalize tar archive: %w", err)
 	}
