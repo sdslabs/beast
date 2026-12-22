@@ -53,6 +53,23 @@ func (buffer *cappedBuffer) Truncated() bool {
 	return buffer.truncated
 }
 
+// ExecAttachmentError means an exec may still be running after its attachment
+// failed. Docker has no per-exec kill API; callers must not treat a deadline as
+// command termination or stop the shared container to enforce it.
+type ExecAttachmentError struct {
+	ContainerID string
+	ExecID      string // Empty when the remote Docker CLI owns the exec ID.
+	Err         error
+}
+
+func (err *ExecAttachmentError) Error() string {
+	return fmt.Sprintf("container %s exec %s attachment ended; command may still be running: %v", err.ContainerID, err.ExecID, err.Err)
+}
+
+func (err *ExecAttachmentError) Unwrap() error { return err.Err }
+
+// ExecContainer runs a command with an attachment-only context deadline.
+// Cancellation closes the output stream, NOT the in-container process tree.
 func ExecContainer(ctx context.Context, containerID string, command []string, outputLimit int) (ExecResult, error) {
 	if containerID == "" {
 		return ExecResult{}, fmt.Errorf("container ID is empty")
@@ -80,7 +97,7 @@ func ExecContainer(ctx context.Context, containerID string, command []string, ou
 	}
 	response, err := client.ContainerExecAttach(ctx, exec.ID, types.ExecStartCheck{})
 	if err != nil {
-		return ExecResult{}, fmt.Errorf("attach container exec: %w", err)
+		return ExecResult{}, &ExecAttachmentError{ContainerID: containerID, ExecID: exec.ID, Err: fmt.Errorf("attach container exec: %w", err)}
 	}
 	defer response.Close()
 
@@ -97,14 +114,14 @@ func ExecContainer(ctx context.Context, containerID string, command []string, ou
 	stdout := &cappedBuffer{remaining: (outputLimit + 1) / 2}
 	stderr := &cappedBuffer{remaining: outputLimit / 2}
 	if _, err := stdcopy.StdCopy(stdout, stderr, response.Reader); err != nil && ctx.Err() == nil {
-		return ExecResult{}, fmt.Errorf("read container exec output: %w", err)
+		return ExecResult{}, &ExecAttachmentError{ContainerID: containerID, ExecID: exec.ID, Err: fmt.Errorf("read container exec output: %w", err)}
 	}
 	if err := ctx.Err(); err != nil {
-		return ExecResult{}, err
+		return ExecResult{}, &ExecAttachmentError{ContainerID: containerID, ExecID: exec.ID, Err: err}
 	}
 	inspection, err := client.ContainerExecInspect(ctx, exec.ID)
 	if err != nil {
-		return ExecResult{}, fmt.Errorf("inspect container exec: %w", err)
+		return ExecResult{}, &ExecAttachmentError{ContainerID: containerID, ExecID: exec.ID, Err: fmt.Errorf("inspect container exec: %w", err)}
 	}
 
 	return ExecResult{

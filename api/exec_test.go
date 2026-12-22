@@ -1,14 +1,38 @@
 package api
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/pkg/auth"
+	"github.com/sdslabs/beastv4/pkg/cr"
 	"gorm.io/gorm"
 )
+
+func TestExecErrorsDoNotClaimCommandTermination(t *testing.T) {
+	for _, test := range []struct {
+		err    error
+		status int
+	}{
+		{context.DeadlineExceeded, http.StatusGatewayTimeout},
+		{fmt.Errorf("remote transport: %w", context.DeadlineExceeded), http.StatusGatewayTimeout},
+		{&cr.ExecAttachmentError{Err: context.DeadlineExceeded}, http.StatusGatewayTimeout},
+		{&cr.ExecAttachmentError{Err: errors.New("lost attachment")}, http.StatusBadGateway},
+		{context.Canceled, http.StatusBadGateway},
+		{errors.New("remote connection failed"), http.StatusBadGateway},
+	} {
+		status, message := execErrorResponse(test.err)
+		if status != test.status || !strings.Contains(message, "attachment") || !strings.Contains(message, "command may continue running") {
+			t.Fatalf("error %v: status=%d message=%q", test.err, status, message)
+		}
+	}
+}
 
 func TestExecChallengeRequestValidation(t *testing.T) {
 	tests := []ExecChallengeRequest{
