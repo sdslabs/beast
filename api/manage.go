@@ -322,7 +322,7 @@ func beastStaticContentHandler(c *gin.Context) {
 // @Param challenge query string true "Name of the challenge to commit"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 500 {object} api.HTTPPlainResp
-// @Router /api/manage/challenge/verify [post]
+// @Router /api/manage/commit/ [post]
 func commitChallenge(c *gin.Context) {
 	challenge := c.PostForm("challenge")
 	if !authorizeChallengeManagement(c, challenge, false) {
@@ -351,7 +351,7 @@ func commitChallenge(c *gin.Context) {
 // @Param challenge query string true "Name of the challenge to verify the deployment configuration for."
 // @Success 200 {object} api.HTTPPlainResp
 // @Success 200 {object} api.HTTPErrorResp
-// @Router /api/manage/commit/ [post]
+// @Router /api/manage/challenge/verify [post]
 func verifyHandler(c *gin.Context) {
 	challengeName := c.PostForm("challenge")
 	if !authorizeChallengeManagement(c, challengeName, true) {
