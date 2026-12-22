@@ -8,6 +8,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// Keep recent diagnostics bounded even for the long-lived API queue. A
+// nonempty snapshot still signals failure to CLI callers after older errors expire.
+const maxRecordedErrors = 1000
+
 type Queue struct {
 	TaskQueue chan Task
 	Mux       sync.RWMutex
@@ -27,6 +31,11 @@ func (q *Queue) RecordError(err error) {
 	}
 	q.Mux.Lock()
 	defer q.Mux.Unlock()
+	if len(q.errors) == maxRecordedErrors {
+		copy(q.errors, q.errors[1:])
+		q.errors[len(q.errors)-1] = err
+		return
+	}
 	q.errors = append(q.errors, err)
 }
 
