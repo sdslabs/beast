@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -81,6 +82,54 @@ func newHTTPServer(address string, handler http.Handler) *http.Server {
 	}
 }
 
+// httpLifecycle stops streams before draining and joins handlers even when
+// Shutdown times out. Closing connections alone does not wait for handlers.
+type httpLifecycle struct {
+	mu       sync.Mutex
+	draining bool
+	streams  chan struct{}
+	handlers sync.WaitGroup
+}
+
+type streamShutdownKey struct{}
+
+func newHTTPLifecycle() *httpLifecycle {
+	return &httpLifecycle{streams: make(chan struct{})}
+}
+
+func (l *httpLifecycle) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		l.mu.Lock()
+		if l.draining {
+			l.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		l.handlers.Add(1)
+		l.mu.Unlock()
+		defer l.handlers.Done()
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), streamShutdownKey{}, l.streams)))
+	})
+}
+
+func (l *httpLifecycle) shutdown(server *http.Server, timeout time.Duration) error {
+	l.mu.Lock()
+	l.draining = true
+	close(l.streams)
+	l.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := server.Shutdown(ctx)
+	if err != nil {
+		// Shutdown leaves active connections open on timeout. Close cancels
+		// their request contexts, then join before shared dependencies close.
+		err = errors.Join(err, server.Close())
+	}
+	l.handlers.Wait()
+	return err
+}
+
 func RunBeastApiServer(ctx context.Context, port, defaultauthorpassword string, autoDeploy, healthProbe, periodicSync bool, noCache bool) error {
 	log.Info("Bootstrapping Beast API server")
 
@@ -144,6 +193,7 @@ func RunBeastApiServer(ctx context.Context, port, defaultauthorpassword string, 
 	// Initialise and start the Hub
 	// Must be started before the Notification Router, since SSE handler has access to SSE Hub
 	sse.Init()
+	defer sse.Shutdown()
 
 	if err := runBeastApiBootsteps(defaultauthorpassword); err != nil {
 		return err
@@ -189,7 +239,8 @@ func RunBeastApiServer(ctx context.Context, port, defaultauthorpassword string, 
 	if noCache {
 		log.Infof("Starting Beast server in no cache mode")
 	}
-	server := newHTTPServer(address, router)
+	lifecycle := newHTTPLifecycle()
+	server := newHTTPServer(address, lifecycle.wrap(router))
 	serverErr := make(chan error, 1)
 	go func() {
 		serverErr <- server.ListenAndServeTLS(config.Cfg.ServerConfig.TLSCertFile, config.Cfg.ServerConfig.TLSKeyFile)
@@ -197,17 +248,19 @@ func RunBeastApiServer(ctx context.Context, port, defaultauthorpassword string, 
 
 	select {
 	case err := <-serverErr:
+		if shutdownErr := lifecycle.shutdown(server, shutdownTimeout); shutdownErr != nil {
+			return errors.Join(err, fmt.Errorf("shut down Beast API: %w", shutdownErr))
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return fmt.Errorf("serve Beast API: %w", err)
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("shut down Beast API: %w", err)
-		}
+		shutdownErr := lifecycle.shutdown(server, shutdownTimeout)
 		err := <-serverErr
+		if shutdownErr != nil {
+			return fmt.Errorf("shut down Beast API: %w", shutdownErr)
+		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("serve Beast API: %w", err)
 		}
