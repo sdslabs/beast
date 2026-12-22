@@ -267,18 +267,18 @@ func issueOTP(c *gin.Context, purpose string, existingUserRequired bool) {
 	c.JSON(http.StatusOK, HTTPPlainResp{Message: "If the request is eligible, an OTP has been sent"})
 }
 
-func verifyRequestedOTP(c *gin.Context, purpose string) (string, bool) {
+func verifyRequestedOTP(c *gin.Context, purpose string) (string, string, bool) {
 	email, err := requestedOTPEmail(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "A valid email address is required"})
-		return "", false
+		return "", "", false
 	}
 	code := strings.TrimSpace(c.PostForm("otp"))
 	if len(code) != 6 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
 		c.JSON(http.StatusUnauthorized, HTTPErrorResp{Error: "Invalid OTP"})
-		return "", false
+		return "", "", false
 	}
-	err = database.VerifyOTPCode(email, purpose, otpCodeHash(email, purpose, code), time.Now())
+	grant, err := database.VerifyOTPCodeGrant(email, purpose, otpCodeHash(email, purpose, code), time.Now())
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrOTPAttempts):
@@ -289,9 +289,9 @@ func verifyRequestedOTP(c *gin.Context, purpose string) (string, bool) {
 			log.Println("Failed to verify OTP:", err)
 			c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "Failed to verify OTP"})
 		}
-		return "", false
+		return "", "", false
 	}
-	return email, true
+	return email, grant, true
 }
 
 // @Summary Send an email verification OTP
@@ -316,7 +316,7 @@ func sendOTPHandler(c *gin.Context) {
 // @Failure 400 {object} api.HTTPErrorResp
 // @Router /auth/verify-otp [post]
 func verifyOTPHandler(c *gin.Context) {
-	if _, ok := verifyRequestedOTP(c, otpPurposeRegistration); !ok {
+	if _, _, ok := verifyRequestedOTP(c, otpPurposeRegistration); !ok {
 		return
 	}
 	c.JSON(http.StatusOK, HTTPPlainResp{Message: "OTP verified successfully"})
@@ -344,7 +344,7 @@ func sendOTPForForgetHandler(c *gin.Context) {
 // @Failure 400 {object} api.HTTPErrorResp
 // @Router /auth/verify-otp-forget [post]
 func verifyOTPForForgetHandler(c *gin.Context) {
-	email, ok := verifyRequestedOTP(c, otpPurposePasswordReset)
+	email, grant, ok := verifyRequestedOTP(c, otpPurposePasswordReset)
 	if !ok {
 		return
 	}
@@ -356,14 +356,14 @@ func verifyOTPForForgetHandler(c *gin.Context) {
 		return
 	}
 
-	if userEntry.Status == 1 {
+	if !auth.UserStatusAllowsAccess(userEntry.Status) {
 		c.JSON(http.StatusForbidden, HTTPErrorResp{
 			Error: "The user has been banned from this competition. Please contact competition admin for more information",
 		})
 		return
 	}
 
-	tempToken, err := auth.GeneratePasswordResetJWT(userEntry.Username, userEntry.Role, 5*time.Minute)
+	tempToken, err := auth.GeneratePasswordResetJWT(userEntry.Username, userEntry.Role, grant, 5*time.Minute)
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{

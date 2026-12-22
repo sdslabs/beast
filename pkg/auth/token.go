@@ -8,9 +8,10 @@ import (
 )
 
 type CustomClaims struct {
-	User     string `json:"usr"`
-	Role     string `json:"role"`
-	TokenUse string `json:"token_use"`
+	User       string `json:"usr"`
+	Role       string `json:"role"`
+	TokenUse   string `json:"token_use"`
+	ResetGrant string `json:"reset_grant,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -54,7 +55,7 @@ func AuthorizePasswordResetClaims(jwtTokenString string) (*CustomClaims, error) 
 	if err != nil {
 		return nil, err
 	}
-	if claims.TokenUse != PasswordResetTokenUse {
+	if claims.TokenUse != PasswordResetTokenUse || claims.ResetGrant == "" {
 		return nil, fmt.Errorf("token is not a password reset token")
 	}
 	return claims, nil
@@ -105,12 +106,16 @@ func GenerateJWT(authEntry AuthModel) (string, error) {
 	return token.SignedString([]byte(JWTSECRET))
 }
 
-func GeneratePasswordResetJWT(username, role string, lifetime time.Duration) (string, error) {
+func GeneratePasswordResetJWT(username, role, grant string, lifetime time.Duration) (string, error) {
+	if grant == "" {
+		return "", fmt.Errorf("password reset grant is required")
+	}
 	now := time.Now()
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, CustomClaims{
-		User:     username,
-		Role:     role,
-		TokenUse: PasswordResetTokenUse,
+		User:       username,
+		Role:       role,
+		TokenUse:   PasswordResetTokenUse,
+		ResetGrant: grant,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(lifetime)),
 			IssuedAt:  jwt.NewNumericDate(now),

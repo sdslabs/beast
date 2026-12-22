@@ -67,7 +67,7 @@ func (request *ExecChallengeRequest) validate() error {
 }
 
 func userCanExecChallenge(user database.User, challenge database.Challenge, maintainer bool) bool {
-	if user.Status != 0 {
+	if !auth.UserStatusAllowsAccess(user.Status) {
 		return false
 	}
 	if user.Role == core.USER_ROLES["admin"] {
@@ -109,7 +109,7 @@ func execChallengeHandler(c *gin.Context) {
 		return
 	}
 	user, err := database.QueryFirstUserEntry("username", claims.User)
-	if err != nil || user.ID == 0 {
+	if err != nil || user.ID == 0 || user.Role != claims.Role {
 		c.JSON(http.StatusForbidden, HTTPErrorResp{Error: "user is not authorized for container execution"})
 		return
 	}
