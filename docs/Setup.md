@@ -24,10 +24,44 @@ Create or select PostgreSQL and Redis services before initialization. Beast can 
 
 For loopback-only development, PostgreSQL may use `sslmode = "disable"` and Redis may use `tls = false`. For any non-loopback address:
 
-- PostgreSQL must use `sslmode = "verify-full"` and `sslrootcert` must identify a readable CA bundle.
-- Redis must use `tls = true`; configure `ca_file` when the service CA is not in system roots and `server_name` when it differs from the host.
+- PostgreSQL must use `sslmode = "verify-full"` and `sslrootcert` must identify a readable CA bundle, unless the explicit externally secured transport exception below is enabled.
+- Redis must use `tls = true` unless its separate explicit externally secured transport exception below is enabled; configure `ca_file` when the service CA is not in system roots and `server_name` when it differs from the host.
 
 Beast stores only its own keys under `beast:*` and creates a command-scoped Redis ACL. Do not reuse the configured application credentials as datastore administrator credentials.
+
+### Externally secured PostgreSQL transport
+
+`[psql_config].externally_secured_transport` defaults to `false`. Set it to `true` only if you secure the entire connection route with Tailscale or an SSH tunnel and authenticate the intended endpoint. Beast does not detect trusted private/Tailscale addresses or establish the tunnel. For non-loopback connections using a mode other than `verify-full`, this opt-in emits a warning that the PostgreSQL peer certificate is not fully verified. It does not relax SSL-mode or root certificate/file validation, change the requested SSL mode, or affect Redis.
+
+For example, merge these settings into `[psql_config]`, replacing `host` with your database's actual Tailscale name or IP:
+
+```toml
+[psql_config]
+host = "postgres.your-tailnet.ts.net"
+port = "5432"
+sslmode = "disable"
+externally_secured_transport = true
+```
+
+`sslmode = "disable"` is acceptable here **only when traffic is routed through the secured tunnel**. Restrict PostgreSQL exposure and tailnet ACLs/firewalls to authorized peers; prevent unencrypted fallback paths. When Beast runs in a container, verify that container-to-Tailscale endpoint traffic actually traverses the encrypted route: a Docker service name, bridge address, or host gateway alone does not provide encryption. Protect any route segments outside the tunnel as well. Prefer `verify-full` with a trusted CA whenever possible. Explicit `verify-ca` and `verify-full` still require a valid `sslrootcert` file; other modes must not specify it.
+
+### Externally secured Redis transport
+
+`[redis_config].externally_secured_transport` defaults to `false` and is independent of the PostgreSQL flag. Set it to `true` with `tls = false` only when you ensure the entire route is encrypted and the intended Redis peer is authenticated externally, for example through Tailscale or an SSH tunnel. Beast does not establish or verify the secured route and does not automatically trust private or Tailscale addresses. For non-loopback connections this opt-in warns that Redis application-level TLS is off; loopback behavior is unchanged.
+
+For example, merge these settings into `[redis_config]`, replacing `host` with your Redis service's actual Tailscale name or IP:
+
+```toml
+[redis_config]
+host = "redis.your-tailnet.ts.net"
+port = "6379"
+tls = false
+ca_file = ""
+server_name = ""
+externally_secured_transport = true
+```
+
+This sample does **not** prove traffic takes an encrypted route. Verify the full route, including container-to-endpoint segments, restrict service exposure and tailnet ACLs/firewalls, and prevent unencrypted fallback paths. A Docker service name, bridge address, or host gateway alone does not provide encryption. Prefer Redis TLS whenever possible. The exception does not turn off or downgrade `tls = true`, CA-file validation, or server-name validation. With `tls = false`, both `ca_file` and `server_name` must remain empty, even with the opt-in.
 
 ## Initialize
 

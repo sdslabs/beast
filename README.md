@@ -6,7 +6,7 @@ Beast is a Linux service for building, deploying, and operating jeopardy-style C
 
 Beast executes organizer-supplied challenge build contexts and controls Docker. Docker socket access and membership in the Docker group are effectively root-equivalent. Run Beast on a dedicated host or VM, use a dedicated unprivileged account, restrict management API access, and treat challenge authors as trusted build-code contributors. Containers reduce risk but are not a security boundary against a hostile kernel exploit.
 
-The controller requires TLS. Non-loopback PostgreSQL connections require `sslmode = "verify-full"` and a CA file; non-loopback Redis connections require TLS. SSH workers verify `known_hosts`, and private keys/configuration files must be regular files with mode `0600`.
+The controller requires TLS. Non-loopback PostgreSQL connections require `sslmode = "verify-full"` and a CA file by default; an [explicit externally secured transport exception](docs/Setup.md#externally-secured-postgresql-transport) is available for operator-secured encrypted routes. Non-loopback Redis connections require TLS by default; Redis has a [separate explicit externally secured transport exception](docs/Setup.md#externally-secured-redis-transport). SSH workers verify `known_hosts`, and private keys/configuration files must be regular files with mode `0600`.
 
 ## Requirements
 
