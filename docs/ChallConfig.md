@@ -123,6 +123,7 @@ Adding `[challenge.checker]`, even empty, turns the challenge into a checker cha
 - `instanced = true` is required, and the challenge can't be named `checker`.
 - Dockerfile challenges must expose port 22 over TCP. `default_port` is the SSH port, so it must be 22; that is also its default here.
 - The image must provide `sshd` and a user named `beast` in the group `beast-grp`. Beast adds the player's public key to that user.
+- Players can't submit a flag. Only a passing check solves the challenge, even if `flag` is set.
 - Players give their public key in the optional `ssh-key` field at registration. A checker challenge can't be spawned without one.
 - `checker/` is kept out of the player's image, and its files can't be listed in `assets`.
 - The Docker host needs the [Hydra network](Setup.md#hydra-network).
