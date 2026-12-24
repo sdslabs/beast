@@ -72,11 +72,11 @@ func StageChallRemote(server config.AvailableServer, challenge database.Challeng
 }
 
 // BuildImageFromTarContextRemote builds a Docker image from the tar context on the remote server.
-func BuildImageFromTarContextRemote(challengeName string, imageTag string, stagedDir, dockerfile string, server config.AvailableServer, limits cr.BuildLimits) ([]byte, string, error) {
+func BuildImageFromTarContextRemote(challengeName, imageTag, extractDir, stagedDir, dockerfile string, server config.AvailableServer, limits cr.BuildLimits) ([]byte, string, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, "", fmt.Errorf("invalid build resource limits: %w", err)
 	}
-	remoteExtractPath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, challengeName)
+	remoteExtractPath := filepath.Join(core.BEAST_REMOTE_GLOBAL_DIR, core.BEAST_STAGING_DIR, challengeName, extractDir)
 	_, err := RunArgsOnServer(server, "rm", "-rf", "--", remoteExtractPath)
 	if err == nil {
 		_, err = RunArgsOnServer(server, "mkdir", "-p", "--", remoteExtractPath)

@@ -105,6 +105,32 @@ Use `_examples/example.config.toml` as the annotated reference.
 
 Remote SSH users need access to Docker on their worker. That permission is root-equivalent; use a dedicated account and key. Beast runs argument-quoted commands and stores remote staging data under the SSH user's `~/.beast` directory.
 
+## Hydra network
+
+Only [checker challenges](ChallConfig.md#checker-challenges) need this. Their players get SSH and often `sudo`, so their instances run on a separate Docker network, `hydra-net`, which stops them from reaching each other, the host, or the internet. Run this on every Docker host that runs checker instances, as root or as a user with `sudo`:
+
+```bash
+./scripts/provision/hydra-net-setup.sh
+```
+
+The script creates the network and adds `iptables` rules to the `mangle` table, where they come before the rules of Docker and other firewalls. Before every spawn, Beast checks the network and reads the rules, and refuses to spawn a checker challenge if either is missing or changed. Run the script again after a reboot if your rules aren't saved.
+
+Reading the rules needs root. If Beast, or the SSH user on a worker, isn't root, allow this one command with `sudo visudo -f /etc/sudoers.d/beast-hydra`. Replace `beast` with that user, and check the path with `command -v iptables`:
+
+```
+beast ALL=(root) NOPASSWD: /usr/sbin/iptables -w -t mangle -S
+```
+
+Test it as that user. The output must include `-A PREROUTING -i hydra0 -j BEAST-hydra0` as the first `PREROUTING` rule:
+
+```bash
+sudo -n iptables -w -t mangle -S
+```
+
+`scripts/provision/hydra-net-teardown.sh --remove-network` removes the network, then the rules. It stops without changing anything while instances are attached.
+
+For events where players get `sudo`, consider turning on Docker's `userns-remap` on that host, so root inside an instance isn't root on the host.
+
 ## Run
 
 ```bash

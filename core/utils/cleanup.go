@@ -1,8 +1,10 @@
 package utils
 
 import (
+	"fmt"
 	"regexp"
 
+	"github.com/docker/docker/errdefs"
 	"github.com/sdslabs/beastv4/core"
 	"github.com/sdslabs/beastv4/core/cache"
 	cfg "github.com/sdslabs/beastv4/core/config"
@@ -77,4 +79,40 @@ func CleanupChallengeImage(chall *database.Challenge) error {
 	}
 
 	return database.UpdateChallenge(chall, map[string]any{"ImageId": ""})
+}
+
+// CheckerImageExists reports whether a challenge's recorded checker image is
+// still present on its worker.
+func CheckerImageExists(chall *database.Challenge) (bool, error) {
+	if !cfg.Cfg.UseLocalDockerDaemon(chall.ServerDeployed) {
+		return remoteManager.CheckIfImageExistsOnRemote(chall.CheckerImageId, cfg.Cfg.AvailableServers[chall.ServerDeployed])
+	}
+	exists, err := cr.CheckIfImageExists(chall.CheckerImageId)
+	if errdefs.IsNotFound(err) {
+		return false, nil
+	}
+	return exists, err
+}
+
+// CleanupCheckerImage removes a challenge's checker image, if it has one. An
+// image that is already gone is not an error.
+func CleanupCheckerImage(chall *database.Challenge) error {
+	if chall.CheckerImageId == "" {
+		return nil
+	}
+	exists, err := CheckerImageExists(chall)
+	if err != nil {
+		return fmt.Errorf("inspect checker image %s: %w", chall.CheckerImageId, err)
+	}
+	if exists {
+		if cfg.Cfg.UseLocalDockerDaemon(chall.ServerDeployed) {
+			err = cr.RemoveImage(chall.CheckerImageId)
+		} else {
+			err = remoteManager.RemoveImageRemote(chall.CheckerImageId, cfg.Cfg.AvailableServers[chall.ServerDeployed])
+		}
+		if err != nil {
+			return fmt.Errorf("remove checker image %s from %s: %w", chall.CheckerImageId, chall.ServerDeployed, err)
+		}
+	}
+	return database.UpdateChallenge(chall, map[string]any{"CheckerImageId": ""})
 }

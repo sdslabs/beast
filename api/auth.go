@@ -13,6 +13,7 @@ import (
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
 	"github.com/sdslabs/beastv4/pkg/auth"
+	"github.com/sdslabs/beastv4/utils"
 	"gorm.io/gorm"
 )
 
@@ -200,6 +201,7 @@ func login(c *gin.Context) {
 // @Param username formData string true "Username"
 // @Param password formData string true "Password"
 // @Param email formData string true "User's email id"
+// @Param ssh-key formData string false "OpenSSH public key for checker instances"
 // @Success 200 {object} api.HTTPPlainResp
 // @Failure 400 {object} api.HTTPPlainResp
 // @Failure 406 {object} api.HTTPPlainResp
@@ -209,6 +211,7 @@ func register(c *gin.Context) {
 	username := c.PostForm("username")
 	password := c.PostForm("password")
 	email := c.PostForm("email")
+	sshKey := strings.TrimSpace(c.PostForm("ssh-key"))
 
 	name = strings.TrimSpace(name)
 	username = strings.TrimSpace(strings.ToLower(username))
@@ -235,6 +238,14 @@ func register(c *gin.Context) {
 	if canonical, err := canonicalMailbox(email); err != nil || canonical != email {
 		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: "A valid email address is required"})
 		return
+	}
+	if sshKey != "" {
+		normalized, err := utils.NormalizeSSHPublicKey(sshKey)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
+			return
+		}
+		sshKey = normalized
 	}
 
 	smtpHost := config.Cfg.MailConfig.SMTPHost
@@ -266,6 +277,7 @@ func register(c *gin.Context) {
 		Name:      name,
 		AuthModel: authModel,
 		Email:     email,
+		SshKey:    sshKey,
 	}
 	err = database.CreateUserEntry(&userEntry)
 
@@ -284,6 +296,33 @@ func register(c *gin.Context) {
 	c.JSON(http.StatusOK, HTTPPlainResp{
 		Message: "User created successfully",
 	})
+}
+
+// Sets the SSH key used for the authenticated user's new checker instances
+// @Summary Sets or replaces the authenticated user's SSH public key
+// @Description The key is added to checker instances spawned after this request. Running instances keep the old key.
+// @Tags auth
+// @Accept x-www-form-urlencoded,mpfd
+// @Produce json
+// @Param ssh-key formData string true "OpenSSH public key"
+// @Security ApiKeyAuth
+// @Success 200 {object} api.HTTPPlainResp
+// @Failure 400 {object} api.HTTPErrorResp
+// @Failure 401 {object} api.HTTPPlainResp
+// @Failure 500 {object} api.HTTPErrorResp
+// @Router /auth/ssh-key [put]
+func updateSSHKeyHandler(c *gin.Context) {
+	key, err := utils.NormalizeSSHPublicKey(c.PostForm("ssh-key"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{Error: err.Error()})
+		return
+	}
+	user := c.MustGet("authenticatedUser").(database.User)
+	if err := database.UpdateUser(&user, map[string]interface{}{"SshKey": key}); err != nil {
+		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "DATABASE ERROR while processing the request."})
+		return
+	}
+	c.JSON(http.StatusOK, HTTPPlainResp{Message: "SSH key updated successfully"})
 }
 
 // ResetPasswordHandler

@@ -18,7 +18,8 @@ type User struct {
 	Challenges  []*Challenge `gorm:"many2many:challenge_maintainers;"`
 	Name        string       `gorm:"not null"`
 	Email       string       `gorm:"non null;unique"`
-	Status      uint         `gorm:"not null;default:0"` // 0 for unbanned, 1 for banned
+	SshKey      string       `gorm:"type:text;not null;default:''"` // Public key added to the player's checker instances.
+	Status      uint         `gorm:"not null;default:0"`            // 0 for unbanned, 1 for banned
 	Score       uint         `gorm:"default:0"`
 	FrozenScore uint         `gorm:"default:0"`
 	Hints       []*Hint      `gorm:"many2many:user_hints;references:HintID;joinReferences:HintID"`

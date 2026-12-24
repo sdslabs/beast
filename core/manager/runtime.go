@@ -62,6 +62,14 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 	if !ok || !server.Active {
 		return nil, fmt.Errorf("deployment worker %q is unavailable", host)
 	}
+	// Only checker instances leave the default network and hardening. Their
+	// players need sshd and maybe sudo, so hydra must be there to contain them.
+	checker := instanceID != "" && config.Challenge.Checker != nil
+	if checker {
+		if err := verifyHydraNetwork(host); err != nil {
+			return nil, fmt.Errorf("verify player network on %s: %w", host, err)
+		}
+	}
 	first, last, err := utils.ParsePortMapping(server.PortRange)
 	if err != nil || last < first {
 		return nil, fmt.Errorf("invalid port range on %s", host)
@@ -110,6 +118,11 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		if instanceID != "" {
 			container.Labels = map[string]string{"beast.instance": "true", "beast.instance.id": instanceID}
 		}
+		if checker {
+			container.ContainerNetwork = core.HYDRA_NETWORK_NAME
+			container.CapAdd = utils.InstanceCapabilities
+			container.AllowPrivilegeEscalation = config.Challenge.Checker.Sudo
+		}
 		for i, port := range ports {
 			container.PortMapping = append(container.PortMapping, cr.PortMapping{HostPort: port, ContainerPort: env.Ports[i]})
 		}
@@ -137,6 +150,50 @@ func startRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfi
 		return r, errors.Join(fmt.Errorf("register ports: %w", err), r.remove())
 	}
 	return r, nil
+}
+
+// startInstanceRuntime starts a player's instance. For checker challenges it
+// also lets the player in over SSH, and removes the runtime if that fails.
+func startInstanceRuntime(challenge *database.Challenge, config *cfg.BeastChallengeConfig, instanceID, playerKey string) (*challengeRuntime, error) {
+	runtime, err := startRuntime(challenge, config, instanceID)
+	if err != nil || config.Challenge.Checker == nil {
+		return runtime, err
+	}
+	if err := runtime.connectPlayer(playerKey); err != nil {
+		return nil, errors.Join(fmt.Errorf("set up player SSH for %s: %w", challenge.Name, err), runtime.remove())
+	}
+	return runtime, nil
+}
+
+// connectPlayer authorizes the player's key in the container they log in to.
+// Compose projects may list another service first, so select the SSH service.
+func (r *challengeRuntime) connectPlayer(playerKey string) error {
+	local := cfg.Cfg.UseLocalDockerDaemon(r.host)
+	server := cfg.Cfg.AvailableServers[r.host]
+	if r.kind == core.DEPLOYMENT_TYPES["docker_compose"] {
+		var id string
+		var err error
+		if local {
+			id, err = cr.ComposeServiceContainer(r.owner, core.SSH_CONTAINER_COMPOSE)
+		} else {
+			id, err = remoteManager.ComposeServiceContainerRemote(server, r.owner, core.SSH_CONTAINER_COMPOSE)
+		}
+		if err != nil {
+			return fmt.Errorf("find %s service: %w", core.SSH_CONTAINER_COMPOSE, err)
+		}
+		r.id = id
+	}
+	if local {
+		return cr.StartPlayerSSH(r.id, playerKey)
+	}
+	return remoteManager.StartPlayerSSHRemote(server, r.id, playerKey)
+}
+
+func verifyHydraNetwork(host string) error {
+	if cfg.Cfg.UseLocalDockerDaemon(host) {
+		return cr.VerifyHydraNetwork(core.HYDRA_NETWORK_NAME, core.HYDRA_BRIDGE_NAME)
+	}
+	return remoteManager.VerifyHydraNetworkRemote(cfg.Cfg.AvailableServers[host], core.HYDRA_NETWORK_NAME, core.HYDRA_BRIDGE_NAME)
 }
 
 func (r challengeRuntime) stop() error {

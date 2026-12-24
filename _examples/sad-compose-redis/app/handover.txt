@@ -1,0 +1,5 @@
+Handover notes
+--------------
+- The cache service was renamed from "cache" to "db" in the last deploy.
+- Cache password: c4che-p4ss-2026
+- The app re-reads /etc/app/app.conf on every request, no restart needed.

@@ -9,6 +9,7 @@ These directories demonstrate Beast challenge formats. They contain public test 
 - `compose-type`: constrained Compose deployment.
 - `instanced-service`, `instanced-compose`: per-user instances.
 - `simple`: Dockerfile-based bare environment.
+- `sad-web-down`, `sad-perms`, `sad-runaway`, `sad-symlink`, `sad-compose-redis`: checker challenges, where players fix a machine over SSH and Beast checks the result. They need [`hydra-net`](../docs/Setup.md#hydra-network) on the Docker host.
 
 Validate before deployment:
 

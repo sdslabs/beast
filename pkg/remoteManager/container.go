@@ -19,11 +19,22 @@ import (
 	"gorm.io/gorm"
 )
 
+func securityArguments(containerConfig cr.CreateContainerConfig) []string {
+	arguments := []string{"--cap-drop", "ALL"}
+	if !containerConfig.AllowPrivilegeEscalation {
+		arguments = append(arguments, "--security-opt", "no-new-privileges=true")
+	}
+	for _, capability := range containerConfig.CapAdd {
+		arguments = append(arguments, "--cap-add", capability)
+	}
+	return arguments
+}
+
 func CreateContainerFromImageRemote(containerConfig cr.CreateContainerConfig, server config.AvailableServer) (string, error) {
 	if err := cr.ValidateResourceLimits(containerConfig.CPUShares, containerConfig.CPUsLimit, containerConfig.Memory, containerConfig.PidsLimit); err != nil {
 		return "", fmt.Errorf("invalid container resource limits: %w", err)
 	}
-	arguments := []string{"docker", "run", "-d", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true"}
+	arguments := append([]string{"docker", "run", "-d"}, securityArguments(containerConfig)...)
 	if containerConfig.ContainerNetwork != "" {
 		arguments = append(arguments, "--network", containerConfig.ContainerNetwork)
 	}

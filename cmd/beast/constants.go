@@ -4,8 +4,13 @@ const (
 	LONG_DESCRIPTION_BEAST = `
                              Beast
                        -----------------
-       Beast is an automatic challenge deployment and management
-       tool for backdoor an always online wargaming web platform.
+       Beast is a CTF backend that deploys and manages challenges
+       for Backdoor, an always online wargaming web platform.
+
+       First steps:
+         beast config  Create configuration interactively.
+         beast init    Initialize dependencies and database schema.
+         beast run     Start the API server.
 
                      @SDSLabs IIT Roorkee`
 

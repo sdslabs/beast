@@ -63,9 +63,13 @@ func ValidateComposeResources(composeFile string, maxMemory, maxPids int64, maxC
 	if err := yaml.UnmarshalStrict(data, &compose); err != nil {
 		return err
 	}
+	return validateServiceResources(compose.Services, maxMemory, maxPids, maxCPUs)
+}
+
+func validateServiceResources(services map[string]composeService, maxMemory, maxPids int64, maxCPUs float32) error {
 	var totalMemory, totalPids int64
 	var totalCPUs float64
-	for name, service := range compose.Services {
+	for name, service := range services {
 		memory, err := parseComposeMemory(service.MemoryLimit)
 		if err != nil || memory <= 0 {
 			return fmt.Errorf("service %q must set a valid positive mem_limit", name)
@@ -265,7 +269,17 @@ func validateComposeEnvFiles(composeDir string, value interface{}) error {
 	return nil
 }
 
-func validateComposeSecurity(composeFile string, compose Compose) error {
+// composePolicy holds the only rules that differ between ordinary and checker challenges.
+type composePolicy struct {
+	capabilities         []string
+	allowPrivilegeGrants bool // Skips the no-new-privileges requirement, which breaks sudo.
+}
+
+var defaultComposePolicy = composePolicy{
+	capabilities: []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
+}
+
+func validateComposeSecurity(composeFile string, compose Compose, policy composePolicy) error {
 	if compose.Secrets != nil || compose.Configs != nil {
 		return fmt.Errorf("top-level secrets and configs are not allowed")
 	}
@@ -309,11 +323,8 @@ func validateComposeSecurity(composeFile string, compose Compose) error {
 		if len(service.Devices) > 0 || len(service.DeviceCgroupRules) > 0 || service.Sysctls != nil {
 			return fmt.Errorf("service %q requests additional host privileges", name)
 		}
-		allowedCapabilities := map[string]struct{}{
-			"CHOWN": {}, "DAC_OVERRIDE": {}, "FOWNER": {}, "SETGID": {}, "SETUID": {},
-		}
 		for _, capability := range service.CapAdd {
-			if _, allowed := allowedCapabilities[strings.ToUpper(capability)]; !allowed {
+			if !StringInSlice(strings.ToUpper(capability), policy.capabilities) {
 				return fmt.Errorf("service %q requests forbidden capability %q", name, capability)
 			}
 		}
@@ -346,7 +357,7 @@ func validateComposeSecurity(composeFile string, compose Compose) error {
 				return fmt.Errorf("service %q uses forbidden security_opt %q", name, option)
 			}
 		}
-		if !noNewPrivileges {
+		if !noNewPrivileges && !policy.allowPrivilegeGrants {
 			return fmt.Errorf("service %q must enable no-new-privileges", name)
 		}
 		for _, volume := range service.Volumes {
@@ -368,13 +379,16 @@ func ExtractPortsFromCompose(composeFile string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error while parsing compose file: %s", err.Error())
 	}
-	if err := validateComposeSecurity(composeFile, raw); err != nil {
+	if err := validateComposeSecurity(composeFile, raw, defaultComposePolicy); err != nil {
 		return nil, err
 	}
+	return composePortVariables(raw.Services)
+}
 
+func composePortVariables(services map[string]composeService) ([]string, error) {
 	portVariables := make([]string, 0)
 	seen := make(map[string]bool)
-	for _, service := range raw.Services {
+	for _, service := range services {
 		for _, port := range service.Ports {
 			match := portRegex.FindStringSubmatch(port)
 			if match == nil {

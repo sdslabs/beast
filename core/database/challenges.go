@@ -52,6 +52,8 @@ type Challenge struct {
 	Format             string `gorm:"not null"`
 	ContainerId        string `gorm:"size:64;uniqueIndex:idx_challenges_active_container_id,where:container_id <> '' AND deleted_at IS NULL"`
 	ImageId            string `gorm:"size:64;uniqueIndex:idx_challenges_active_image_id,where:image_id <> '' AND deleted_at IS NULL"`
+	CheckerImageId     string `gorm:"size:64;not null;default:''"`
+	HasChecker         bool   `gorm:"not null;default:false"`
 	Status             string `gorm:"not null;default:'Undeployed'"`
 	DeploymentType     string `gorm:"not null;default:'standard_docker'"`
 	AuthorID           uint   `gorm:"not null"`
@@ -65,6 +67,13 @@ type Challenge struct {
 	ServerDeployed     string  `gorm:"type:varchar(64)"`
 	Instanced          bool    `gorm:"not null;default:false"`
 	InstanceExpiration int64   `gorm:"default:0"`
+}
+
+// SolvedByChecker reports whether only a passing check may award this challenge.
+// HasChecker mirrors the config, so a failed build cannot reopen flag submission.
+// The image ID covers challenges deployed before HasChecker existed.
+func (challenge *Challenge) SolvedByChecker() bool {
+	return challenge.HasChecker || challenge.CheckerImageId != ""
 }
 
 type UserChallenges struct {

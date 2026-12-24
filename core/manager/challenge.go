@@ -220,7 +220,16 @@ func GetDeployWork(challengeName string) (*wpool.Task, error) {
 			return nil, errors.New("CONTAINER RUNTIME ERROR")
 		}
 
-		if imageExist {
+		checkerReady, err := checkerImageReady(&challenge)
+		if err != nil {
+			log.Errorf("Error while checking the checker image of %s: %s", challengeName, err)
+			return nil, errors.New("CONTAINER RUNTIME ERROR")
+		}
+
+		if imageExist && !checkerReady {
+			// Fall through to a staged deploy, which rebuilds both images.
+			log.Infof("Checker image for %s is missing, committing the challenge again", challengeName)
+		} else if imageExist {
 			log.Debugf("Found a commited instance of the challenge with image ID %s", challenge.ImageId)
 			log.Debugf("Challenge is already in commited stage.")
 			// Challenge is already in commited stage here, so skip commit and stage step and start
@@ -635,6 +644,9 @@ func undeployChallenge(challengeName string, purge bool) error {
 			if err := coreUtils.CleanupChallengeImage(&challenge); err != nil {
 				return err
 			}
+		}
+		if err := coreUtils.CleanupCheckerImage(&challenge); err != nil {
+			return err
 		}
 
 		log.Infof("Purging the challenge : %s", challenge.Name)

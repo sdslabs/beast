@@ -54,7 +54,7 @@ Instanced challenges create per-user runtime instances. Expiration falls back to
 
 ## Dockerfile environments
 
-Non-static challenges require a Dockerfile or a Compose definition. The Dockerfile defaults to `Dockerfile` in the challenge root. Install dependencies and specify the runtime user and command in the image. Beast drops all capabilities and enables no-new-privileges.
+Non-static challenges require a Dockerfile or a Compose definition. The Dockerfile defaults to `Dockerfile` in the challenge root. Install dependencies and specify the runtime user and command in the image. Beast drops all capabilities and enables no-new-privileges. Only [checker challenges](#checker-challenges) relax this.
 
 ```toml
 [challenge.env]
@@ -90,6 +90,85 @@ static_dir = "public"
 Use a distinct host variable per binding, for example `${APP_PORT}:8080` or `${DNS_PORT}:53/udp`. Only port interpolation is accepted. Each service must drop all capabilities and enable `no-new-privileges:true`. Only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, and `SETUID` may be added back. Build contexts and Dockerfiles must remain inside the challenge directory, and every service must comply with global resource ceilings.
 
 `docker_compose` and `docker_context` are mutually exclusive.
+
+## Checker challenges
+
+A checker challenge gives each player a broken machine over SSH, often with `sudo`, and Beast checks whether they fixed it. The check runs in a separate container built from the challenge's `checker/` directory, so a player with root can't read or change it.
+
+```
+my-challenge/
+  beast.toml
+  Dockerfile            # the player's machine
+  checker/
+    Dockerfile          # the checker image; must place check.sh at /check/check.sh and make it executable
+    check.sh            # exit 0 = solved, anything else = not solved
+```
+
+```toml
+[challenge.metadata]
+instanced = true
+
+[challenge.env]
+ports = [22]
+default_port = 22
+
+[challenge.checker]
+timeout = 30        # seconds, 1-120, default 30
+sudo = false        # true: players can use sudo, if the image sets it up
+share_pid = false   # true: the checker sees the player's processes, and their files at /proc/1/root/
+```
+
+Adding `[challenge.checker]`, even empty, turns the challenge into a checker challenge:
+
+- `instanced = true` is required, and the challenge can't be named `checker`.
+- Dockerfile challenges must expose port 22 over TCP. `default_port` is the SSH port, so it must be 22; that is also its default here.
+- The image must provide `sshd` and a user named `beast` in the group `beast-grp`. Beast adds the player's public key to that user.
+- Players can't submit a flag. Only a passing check solves the challenge, even if `flag` is set.
+- Players give their public key in the optional `ssh-key` field at registration. A checker challenge can't be spawned without one.
+- `checker/` is kept out of the player's image, and its files can't be listed in `assets`.
+- The Docker host needs the [Hydra network](Setup.md#hydra-network).
+
+### Extra privileges
+
+Ordinary challenges drop every capability and can't use `sudo`. A checker challenge's instances keep these capabilities instead, which `sshd` needs:
+
+`CHOWN DAC_OVERRIDE FOWNER FSETID SETUID SETGID KILL NET_BIND_SERVICE SYS_CHROOT AUDIT_WRITE`
+
+`sudo` stays blocked by `no-new-privileges`, even if the image installs it. To give players `sudo`, set `sudo = true` under `[challenge.checker]`, install it in the challenge's `Dockerfile` and add a sudoers file, for example `beast ALL=(ALL) NOPASSWD:ALL` in `/etc/sudoers.d/beast` with mode 440. See `_examples/sad-perms`.
+
+### Compose checker challenges
+
+The rules in [Compose environments](#compose-environments) still apply, including `cap_drop: [ALL]` and resource limits on every service, with these differences:
+
+- `cap_add` may use any capability listed above, and with `sudo = true`, `no-new-privileges:true` is optional. Keep it on services that players don't log in to.
+- The service named `ssh` is the player's machine. It publishes exactly one port, `${VARIABLE}:22`, and no other service publishes any.
+- Declare two networks: the external `hydra-net`, and one with `internal: true`. Every service lists the internal network under `networks`; only `ssh` also joins `hydra-net`.
+
+See `_examples/sad-compose-redis`.
+
+### Writing check.sh
+
+What the checker can reach:
+
+| Challenge | Reach |
+|---|---|
+| Dockerfile | The player's ports on `127.0.0.1` |
+| Compose | Every service on the internal network, by service name (the player's box is `ssh`) |
+| Either, with `share_pid = true` | The player's processes and files under `/proc/1/root/` |
+
+With `share_pid = true`, the checker always runs as root, even if its image sets another `USER`. That lets it read the player's files and keeps the player out of its own, so don't switch to another user in `check.sh`.
+
+Rules for `check.sh`. The player is root, so assume they can fake anything on their machine:
+
+- Check the state the fix changes, not only the symptom. For example: the folder's owner, not just a fresh file.
+- Never run the player's binaries (`/proc/1/root/usr/bin/...`). Use the checker image's own tools.
+- Exit 0 only on positive proof. Any error must end in a non-zero exit.
+- Reject symlinks under `/proc/1/root/`: absolute links resolve inside the checker's own filesystem.
+- Use `127.0.0.1`, not `localhost`, and `curl -m 5` or similar timeouts.
+- Don't put the expected answer in arguments or output.
+- For process checks with `share_pid`, use bash builtins over `/proc/*/cmdline`. The player can rename processes, so check what the process does as well.
+
+Players only see that their instance doesn't solve the challenge yet. The exit code and output go to Beast's log, so use different exit codes for different steps to help organizers debug. Exit code 124 means the check timed out. A check that fails because the instance expired or was deleted meanwhile doesn't count as an attempt.
 
 ## Resources
 

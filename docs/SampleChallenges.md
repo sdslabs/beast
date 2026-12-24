@@ -8,6 +8,13 @@ The maintained examples live in `_examples/`:
 - `bare-docker`: custom Dockerfile challenge.
 - `compose-type`: constrained multi-service Compose challenge.
 - `instanced-service` and `instanced-compose`: per-user runtime instances.
+- `sad-web-down`: SSH in and fix a misconfigured nginx. The checker tests it over the network.
+- `sad-perms`: give a service its data folder back. The checker reads files through `share_pid`.
+- `sad-runaway`: stop a miner and the script that restarts it. The checker reads processes through `share_pid`.
+- `sad-symlink`: restore a settings file from a backup. The checker rejects symlinks.
+- `sad-compose-redis`: point an app at its Redis. The checker reaches both Compose services.
+
+The `sad-*` examples are [checker challenges](ChallConfig.md#checker-challenges). They need the [Hydra network](Setup.md#hydra-network), and players need an SSH key on their account. Their flags are placeholders: players solve them by passing the check.
 
 Validate an example before deployment:
 

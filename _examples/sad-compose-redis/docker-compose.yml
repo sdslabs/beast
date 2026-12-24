@@ -1,0 +1,39 @@
+# The "ssh" service is the player's machine. It is the only one that may publish a
+# port or join hydra-net. It has no no-new-privileges, because that breaks sudo.
+services:
+  ssh:
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, FSETID, SETUID, SETGID, KILL, NET_BIND_SERVICE, SYS_CHROOT, AUDIT_WRITE]
+    mem_limit: 192m
+    cpus: 0.2
+    pids_limit: 80
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${SSH_PORT}:22"
+    networks:
+      - exposed
+      - internal
+    depends_on:
+      - db
+
+  db:
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.05
+    pids_limit: 20
+    image: redis:7
+    command: ["redis-server", "--requirepass", "c4che-p4ss-2026"]
+    networks:
+      - internal
+
+networks:
+  exposed:
+    external: true
+    name: hydra-net
+  internal:
+    driver: bridge
+    internal: true

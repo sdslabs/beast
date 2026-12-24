@@ -136,15 +136,16 @@ func BuildImageFromTarContext(challengeName, challengeTag, tarContextPath, docke
 	defer builderContext.Close()
 
 	buildOptions := types.ImageBuildOptions{
-		Tags:       []string{challengeTag},
-		Remove:     true,
-		Dockerfile: dockerCtxFile,
-		NoCache:    noCache,
-		CPUShares:  limits.CPUShares,
-		CPUPeriod:  100000,
-		CPUQuota:   CPUQuota(limits.CPUs),
-		Memory:     limits.Memory,
-		MemorySwap: limits.Memory,
+		Tags:        []string{challengeTag},
+		Remove:      true,
+		ForceRemove: true, // remove the build container even if the build fails
+		Dockerfile:  dockerCtxFile,
+		NoCache:     noCache,
+		CPUShares:   limits.CPUShares,
+		CPUPeriod:   100000,
+		CPUQuota:    CPUQuota(limits.CPUs),
+		Memory:      limits.Memory,
+		MemorySwap:  limits.Memory,
 		Ulimits: []*units.Ulimit{{
 			Name: "nproc",
 			Soft: limits.Pids,

@@ -126,6 +126,9 @@ const ( //names
 	BEAST_LEADERBOARD_CACHE     string = "leaderboard.json"
 	POSTGRES_SUPER_USER         string = "postgres"
 	REDIS_DEFAULT_USER          string = "default"
+	SAD_CHECK_SCRIPT            string = "check.sh"
+	SAD_CHECKER_DIR             string = "checker"
+	SSH_CONTAINER_COMPOSE       string = "ssh" // Compose service that players SSH into.
 )
 
 const ( //paths
@@ -169,6 +172,8 @@ const ( // chall env
 	DEFAULT_XINETD_CONF_FILE     string = "xinetd.conf"
 	ALLOWED_MIN_PORT_VALUE       uint32 = 10000
 	ALLOWED_MAX_PORT_VALUE       uint32 = 20000
+	HYDRA_NETWORK_NAME           string = "hydra-net"
+	HYDRA_BRIDGE_NAME            string = "hydra0"
 )
 const ( // default config
 
@@ -184,7 +189,7 @@ const ( // default config
 	ITERATIONS               int     = 65536
 	HASH_LENGTH              int     = 32
 	TIMEPERIOD               int64   = 6 * 60 * 60
-	SSH_PORT                 int     = 22
+	SSH_PORT                 uint32  = 22
 )
 
 const ( // roles

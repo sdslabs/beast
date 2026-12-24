@@ -38,6 +38,14 @@ fi
 
 BEAST_OUTPUT=${BEAST_OUTPUT:-"$(go env GOPATH)/bin/beast"} make -C "${repo_dir}" build
 
+# Only challenges with a [challenge.checker] section need hydra-net. It changes
+# the host's firewall, so it can be skipped, and its failure is not fatal.
+if [[ "${BEAST_SKIP_HYDRA:-0}" == 1 ]]; then
+  echo "Skipped hydra-net setup; checker challenges will not start."
+elif ! "${repo_dir}/scripts/provision/hydra-net-setup.sh"; then
+  echo "hydra-net setup failed; checker challenges will not start until scripts/provision/hydra-net-setup.sh succeeds." >&2
+fi
+
 if [[ "${created_config}" == true ]]; then
   echo "Created ${config_file} with unique JWT and datastore credentials."
   echo "Before starting Beast, configure PostgreSQL, Redis, SMTP, and TLS certificate paths."

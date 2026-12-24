@@ -63,9 +63,15 @@ func stageChallenge(challengeDir string, config *cfg.BeastChallengeConfig) error
 		if dir := config.Challenge.Env.StaticContentDir; dir != "" {
 			skip = append(skip, filepath.Join(contextDir, dir))
 		}
+		if config.Challenge.Checker != nil {
+			skip = append(skip, filepath.Join(contextDir, core.SAD_CHECKER_DIR))
+		}
 		if err := utils.Tar(contextDir, stagingDir, skip); err != nil {
 			return err
 		}
+	}
+	if err := stageChecker(contextDir, stagingDir, config.Challenge); err != nil {
+		return err
 	}
 
 	log.Debugf("Copying challenge config to staging directory")
@@ -110,6 +116,17 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			return err
 		}
 	}
+	limits := cr.BuildLimits{
+		CPUShares: config.Resources.CPUShares,
+		CPUs:      config.Resources.CPUsLimit,
+		Memory:    config.Resources.Memory,
+		Pids:      config.Resources.PidsLimit,
+	}
+	// Build the checker first. If it fails, no challenge image is recorded, so
+	// the next deploy commits again instead of reusing a challenge without one.
+	if err := replaceCheckerImage(challenge, &config, challengeStagingDir, limits, noCache); err != nil {
+		return err
+	}
 	var (
 		imageId  string
 		buildErr error
@@ -147,12 +164,7 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 	} else {
 		if cfg.Cfg.UseLocalDockerDaemon(challenge.ServerDeployed) {
 			var buff *bytes.Buffer
-			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCtx, noCache, cr.BuildLimits{
-				CPUShares: config.Resources.CPUShares,
-				CPUs:      config.Resources.CPUsLimit,
-				Memory:    config.Resources.Memory,
-				Pids:      config.Resources.PidsLimit,
-			})
+			buff, imageId, buildErr = cr.BuildImageFromTarContext(challengeName, challengeTag, stagedPath, config.Challenge.Env.DockerCtx, noCache, limits)
 			if buff != nil {
 				logBytes = buff.Bytes()
 			} else {
@@ -166,35 +178,11 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 			if err != nil {
 				return fmt.Errorf("error while checking if the challenge is staged on the remote server")
 			}
-			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, remoteStagedPath, config.Challenge.Env.DockerCtx, server, cr.BuildLimits{
-				CPUShares: config.Resources.CPUShares,
-				CPUs:      config.Resources.CPUsLimit,
-				Memory:    config.Resources.Memory,
-				Pids:      config.Resources.PidsLimit,
-			})
+			logBytes, imageId, buildErr = remoteManager.BuildImageFromTarContextRemote(challengeName, challengeTag, challengeName, remoteStagedPath, config.Challenge.Env.DockerCtx, server, limits)
 		}
 	}
-	// Create logs directory for the challenge in staging directory.
-	challengeStagingLogsDir := filepath.Join(challengeStagingDir, core.BEAST_CHALLENGE_LOGS_DIR)
-	err = os.MkdirAll(challengeStagingLogsDir, 0700)
-	if err != nil {
-		log.Errorf("Could not create challenge logs directory : %s : %s", challengeStagingLogsDir, err)
-	} else if logBytes != nil {
-		if err := os.Chmod(challengeStagingLogsDir, 0700); err != nil {
-			return fmt.Errorf("secure build log directory: %w", err)
-		}
-		logFile, err := os.CreateTemp(challengeStagingLogsDir, challengeName+".*.log")
-		if err != nil {
-			return fmt.Errorf("create build log: %w", err)
-		}
-		if _, err := logFile.Write(logBytes); err != nil {
-			_ = logFile.Close()
-			return fmt.Errorf("write build log: %w", err)
-		}
-		if err := logFile.Close(); err != nil {
-			return fmt.Errorf("close build log: %w", err)
-		}
-		log.Debug("Logs written to log file for the challenge")
+	if err := writeBuildLog(challengeStagingDir, challengeName, logBytes); err != nil {
+		return err
 	}
 
 	if buildErr != nil {
@@ -215,6 +203,34 @@ func commitChallenge(challenge *database.Challenge, config cfg.BeastChallengeCon
 
 	log.Infof("Image build for `%s` done", challengeName)
 
+	return nil
+}
+
+// writeBuildLog saves build output in the challenge's private staging directory.
+func writeBuildLog(stagingDir, prefix string, output []byte) error {
+	logsDir := filepath.Join(stagingDir, core.BEAST_CHALLENGE_LOGS_DIR)
+	if err := os.MkdirAll(logsDir, 0700); err != nil {
+		log.Errorf("Could not create challenge logs directory : %s : %s", logsDir, err)
+		return nil
+	}
+	if output == nil {
+		return nil
+	}
+	if err := os.Chmod(logsDir, 0700); err != nil {
+		return fmt.Errorf("secure build log directory: %w", err)
+	}
+	logFile, err := os.CreateTemp(logsDir, prefix+".*.log")
+	if err != nil {
+		return fmt.Errorf("create build log: %w", err)
+	}
+	if _, err := logFile.Write(output); err != nil {
+		_ = logFile.Close()
+		return fmt.Errorf("write build log: %w", err)
+	}
+	if err := logFile.Close(); err != nil {
+		return fmt.Errorf("close build log: %w", err)
+	}
+	log.Debug("Logs written to log file for the challenge")
 	return nil
 }
 
@@ -396,6 +412,10 @@ func bootstrapDeployPipeline(challengeDir string, skipStage bool, skipCommit boo
 		if config.Challenge.Env.DockerCompose == "" && challenge.ImageId == "" {
 			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
 			return fmt.Errorf("COMMIT ERROR: Cannot skip commit step, no Image ID found for challenge.")
+		}
+		if config.Challenge.Checker != nil && challenge.CheckerImageId == "" {
+			database.UpdateChallenge(&challenge, map[string]interface{}{"status": core.DEPLOY_STATUS["undeployed"]})
+			return fmt.Errorf("COMMIT ERROR: Cannot skip commit step, no checker image found for challenge.")
 		}
 		log.Debugf("Skipping commit phase")
 	}

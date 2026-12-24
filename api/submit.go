@@ -108,6 +108,14 @@ func submitFlagHandler(c *gin.Context) {
 		return
 	}
 
+	// The configured flag of a checker challenge must never award a solve.
+	if challenge.SolvedByChecker() {
+		c.JSON(http.StatusBadRequest, HTTPErrorResp{
+			Error: "This challenge is solved by checking your instance, not by submitting a flag.",
+		})
+		return
+	}
+
 	if challenge.PreReqs != "" {
 		preReqsStatus, err := database.CheckPreReqsStatus(challenge, user.ID)
 		if err != nil {

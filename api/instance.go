@@ -80,7 +80,7 @@ func spawnInstanceHandler(ctx *gin.Context) {
 	user := ctx.MustGet("authenticatedUser").(database.User)
 	userID := fmt.Sprintf("%d", user.ID)
 
-	instance, err := manager.SpawnInstance(challengeName, userID, user.Username)
+	instance, err := manager.SpawnInstance(challengeName, userID, user.Username, user.SshKey)
 	if err != nil {
 		if instance != nil {
 			ctx.JSON(http.StatusConflict, HTTPErrorResp{
