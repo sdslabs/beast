@@ -72,8 +72,12 @@ func CheckerRunArgs(name string, config CheckerConfig) []string {
 		"--label", fmt.Sprintf("%s=%d", checkerDeadlineLabel, time.Now().Add(config.Timeout+checkerRemovalGrace).Unix()),
 	}
 	if config.PIDContainer != "" {
-		// Reading other users' /proc entries needs these two capabilities.
+		// Reading other users' /proc entries needs these two capabilities, and
+		// only root gets them. They also keep the player out of the checker's own
+		// /proc entries: the kernel refuses callers with fewer capabilities. A
+		// non-root checker would have none, and a player could take on its UID.
 		args = append(args, "--pid", "container:"+config.PIDContainer,
+			"--user", "0:0",
 			"--cap-add", "SYS_PTRACE",
 			"--cap-add", "DAC_READ_SEARCH",
 		)

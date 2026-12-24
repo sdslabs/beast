@@ -25,12 +25,12 @@ func TestCheckerRunArgs(t *testing.T) {
 			t.Errorf("missing %q in %q", want, joined)
 		}
 	}
-	if slices.Contains(args, "--cap-add") || slices.Contains(args, "--pid") {
+	if slices.Contains(args, "--cap-add") || slices.Contains(args, "--pid") || slices.Contains(args, "--user") {
 		t.Errorf("checker got extra privileges without share_pid: %v", args)
 	}
 	config.PIDContainer = "player"
-	if joined := strings.Join(CheckerRunArgs("name", config), " "); !strings.Contains(joined, "--pid container:player") {
-		t.Errorf("missing PID namespace in %q", joined)
+	if joined := strings.Join(CheckerRunArgs("name", config), " "); !strings.Contains(joined, "--pid container:player --user 0:0") {
+		t.Errorf("missing PID namespace or root user in %q", joined)
 	}
 }
 

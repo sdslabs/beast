@@ -156,6 +156,8 @@ What the checker can reach:
 | Compose | Every service on the internal network, by service name (the player's box is `ssh`) |
 | Either, with `share_pid = true` | The player's processes and files under `/proc/1/root/` |
 
+With `share_pid = true`, the checker always runs as root, even if its image sets another `USER`. That lets it read the player's files and keeps the player out of its own, so don't switch to another user in `check.sh`.
+
 Rules for `check.sh`. The player is root, so assume they can fake anything on their machine:
 
 - Check the state the fix changes, not only the symptom. For example: the folder's owner, not just a fresh file.
