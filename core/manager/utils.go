@@ -259,6 +259,7 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 			ServerDeployed:  availableServerHostname,
 			DeploymentType:  deploymentType,
 			Instanced:       config.Challenge.Metadata.Instanced,
+			HasChecker:      config.Challenge.Checker != nil,
 			// Keep explicit-vs-default intent; zero resolves against the current
 			// global default, just as the staged configuration does at spawn.
 			InstanceExpiration: config.Challenge.Metadata.InstanceExpiration,
@@ -279,6 +280,7 @@ func UpdateOrCreateChallengeDbEntry(challEntry *database.Challenge, config cfg.B
 				"description": desired.Description, "assets": desired.Assets,
 				"additional_links": desired.AdditionalLinks, "difficulty": desired.Difficulty,
 				"deployment_type": desired.DeploymentType, "instance_expiration": desired.InstanceExpiration,
+				"has_checker": desired.HasChecker,
 			}
 			if err := tx.Model(&updated).Omit(clause.Associations).Updates(updates).Error; err != nil {
 				return err

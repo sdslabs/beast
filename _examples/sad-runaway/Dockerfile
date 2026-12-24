@@ -13,7 +13,8 @@ COPY worker.sh /usr/local/bin/worker
 COPY miner.sh /opt/.cache/kworkerd
 COPY update-agent.sh /usr/local/bin/update-agent
 COPY start.sh /usr/local/bin/start-services
-RUN chmod +x /usr/local/bin/worker /opt/.cache/kworkerd /usr/local/bin/update-agent /usr/local/bin/start-services
+RUN mkdir -p /var/lib/worker \
+    && chmod +x /usr/local/bin/worker /opt/.cache/kworkerd /usr/local/bin/update-agent /usr/local/bin/start-services
 
 EXPOSE 22
 CMD ["/usr/local/bin/start-services"]

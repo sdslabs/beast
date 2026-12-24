@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -171,6 +172,50 @@ func TestCheckerNetworkSharesSingleContainer(t *testing.T) {
 	network, err := checkerNetwork(&cache.Instance{ContainerID: "abc", DeploymentType: core.DEPLOYMENT_TYPES["standard_docker"]})
 	if err != nil || network != "container:abc" {
 		t.Fatalf("network %q, %v", network, err)
+	}
+}
+
+func TestTeardownInterruptsChecks(t *testing.T) {
+	failure := errors.New("no such container")
+	for _, test := range []struct {
+		name        string
+		teardown    string // The instance torn down during the check.
+		exitCode    int
+		err         error
+		interrupted bool
+	}{
+		{"failed, no teardown", "", 1, nil, false},
+		{"failed, other instance", "other", 1, nil, false},
+		{"failed", "mine", 137, nil, true},
+		{"could not run", "mine", 0, failure, true},
+		{"passed", "mine", 0, nil, false},
+	} {
+		result, err := checkInstance("mine", func() (cr.ExecResult, error) {
+			if test.teardown != "" {
+				// The teardown may finish before the checker does.
+				interruptChecks(test.teardown)()
+			}
+			return cr.ExecResult{ExitCode: test.exitCode}, test.err
+		})
+		if errors.Is(err, ErrCheckInterrupted) != test.interrupted || (test.err != nil && !errors.Is(err, test.err)) || result.ExitCode != test.exitCode {
+			t.Errorf("%s: exit code %d, error %v", test.name, result.ExitCode, err)
+		}
+	}
+
+	done := interruptChecks("mine")
+	if _, err := checkInstance("mine", func() (cr.ExecResult, error) {
+		t.Error("a check started during a teardown")
+		return cr.ExecResult{}, nil
+	}); !errors.Is(err, ErrCheckInterrupted) {
+		t.Errorf("check during a teardown: %v", err)
+	}
+	done()
+	// A failed teardown keeps the instance, so it must stay checkable.
+	if _, err := checkInstance("mine", func() (cr.ExecResult, error) { return cr.ExecResult{}, nil }); err != nil {
+		t.Errorf("check after a teardown: %v", err)
+	}
+	if len(instanceChecks.running)+len(instanceChecks.tearingDown) != 0 {
+		t.Errorf("finished checks were kept: %+v", instanceChecks.running)
 	}
 }
 

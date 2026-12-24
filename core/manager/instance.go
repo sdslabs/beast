@@ -131,6 +131,8 @@ func KillInstance(instanceID string) error {
 		return fmt.Errorf("instance not found: %w", err)
 	}
 
+	defer interruptChecks(instanceID)()
+
 	// Release only ports still indexed to this owner. Replaying instance.Port
 	// after a metadata-deletion failure could free ports already reassigned.
 	runtime := challengeRuntime{host: instance.ServerDeployed, id: instance.ContainerID, owner: instance.PortOwnerID(), kind: instance.DeploymentType}

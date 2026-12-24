@@ -20,6 +20,7 @@ import (
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
+	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/cr"
 	"github.com/sdslabs/beastv4/utils"
@@ -202,8 +203,34 @@ func TestCheckChallengeAndSSHKey(t *testing.T) {
 	expect("no checker", aliceToken, plain.ID, mineElsewhere, 400, false, 0)
 	tries(0)
 
+	// The configured flag must not be a second way to solve a checker challenge,
+	// even while its checker image is missing.
+	check(db.Model(&database.Challenge{}).Where("id IN ?", []uint{sad.ID, plain.ID}).Update("flag", "FLAG{unused}").Error)
+	submit := func(challenge uint) (int, string) {
+		return request("POST", "/api/submit/challenge", aliceToken, url.Values{"chall_id": {fmt.Sprint(challenge)}, "flag": {"FLAG{unused}"}})
+	}
+	runs = 0
+	for _, columns := range []map[string]any{
+		{"checker_image_id": "checker-image", "has_checker": false},
+		{"checker_image_id": "", "has_checker": true},
+		{"checker_image_id": "checker-image", "has_checker": true},
+	} {
+		check(db.Model(&database.Challenge{}).Where("id = ?", sad.ID).Updates(columns).Error)
+		if code, body := submit(sad.ID); code != 400 || !strings.Contains(body, "checking your instance") {
+			t.Fatalf("flag of a checker challenge with %v: %d %s", columns, code, body)
+		}
+	}
+	tries(0)
+	check(db.First(&stored, alice.ID).Error)
+	if runs != 0 || stored.Score != 0 {
+		t.Fatalf("flag submission ran %d checks and scored %d", runs, stored.Score)
+	}
+
 	checkerErr = errors.New("secret docker error")
 	expect("broken checker", aliceToken, sad.ID, mine, 500, false, 1)
+	tries(0)
+	checkerErr = errors.Join(manager.ErrCheckInterrupted, errors.New("secret docker error"))
+	expect("instance torn down", aliceToken, sad.ID, mine, 409, false, 1)
 	tries(0)
 	checkerErr, result = nil, cr.ExecResult{ExitCode: 1, Stdout: "secret hint"}
 	expect("unsolved", aliceToken, sad.ID, mine, 200, false, 1)
@@ -215,6 +242,9 @@ func TestCheckChallengeAndSSHKey(t *testing.T) {
 	check(db.First(&stored, alice.ID).Error)
 	if stored.Score != 100 {
 		t.Fatalf("score = %d, want 100", stored.Score)
+	}
+	if code, body := submit(plain.ID); code != 200 || !strings.Contains(body, `"success":true`) {
+		t.Fatalf("flag of an ordinary challenge: %d %s", code, body)
 	}
 
 	check(db.Model(&database.UserChallenges{}).Where("user_id = ?", alice.ID).Update("solved", false).Error)

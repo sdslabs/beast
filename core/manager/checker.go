@@ -1,9 +1,11 @@
 package manager
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/sdslabs/beastv4/core"
@@ -20,9 +22,76 @@ import (
 
 const checkerArchive = core.SAD_CHECKER_DIR + ".tar.gz"
 
+// ErrCheckInterrupted means the instance was torn down during a check, so the
+// result says nothing about the player's solution.
+var ErrCheckInterrupted = errors.New("instance was torn down during the check")
+
+// instanceChecks lets a teardown tell the checks running on the same instance
+// that it broke them. Neither waits for the other.
+var instanceChecks = struct {
+	sync.Mutex
+	running     map[string]map[*bool]struct{} // Values point to "interrupted" flags.
+	tearingDown map[string]struct{}
+}{running: map[string]map[*bool]struct{}{}, tearingDown: map[string]struct{}{}}
+
+// interruptChecks marks the instance's running checks, and refuses new ones
+// until the returned function is called.
+func interruptChecks(instanceID string) (done func()) {
+	instanceChecks.Lock()
+	defer instanceChecks.Unlock()
+	instanceChecks.tearingDown[instanceID] = struct{}{}
+	for interrupted := range instanceChecks.running[instanceID] {
+		*interrupted = true
+	}
+	return func() {
+		instanceChecks.Lock()
+		defer instanceChecks.Unlock()
+		delete(instanceChecks.tearingDown, instanceID)
+	}
+}
+
+// checkInstance runs a check and returns ErrCheckInterrupted if a teardown may
+// have made it fail. A pass is positive proof and stands.
+func checkInstance(instanceID string, check func() (cr.ExecResult, error)) (cr.ExecResult, error) {
+	interrupted := new(bool)
+	instanceChecks.Lock()
+	if _, ok := instanceChecks.tearingDown[instanceID]; ok {
+		instanceChecks.Unlock()
+		return cr.ExecResult{ExitCode: 1}, ErrCheckInterrupted
+	}
+	if instanceChecks.running[instanceID] == nil {
+		instanceChecks.running[instanceID] = map[*bool]struct{}{}
+	}
+	instanceChecks.running[instanceID][interrupted] = struct{}{}
+	instanceChecks.Unlock()
+	defer func() {
+		instanceChecks.Lock()
+		defer instanceChecks.Unlock()
+		delete(instanceChecks.running[instanceID], interrupted)
+		if len(instanceChecks.running[instanceID]) == 0 {
+			delete(instanceChecks.running, instanceID)
+		}
+	}()
+
+	result, err := check()
+	instanceChecks.Lock()
+	defer instanceChecks.Unlock()
+	if *interrupted && (err != nil || result.ExitCode != 0) {
+		return result, errors.Join(ErrCheckInterrupted, err)
+	}
+	return result, err
+}
+
 // RunChallengeChecker runs a challenge's checker image against an instance.
-// Exit code 0 means the player solved it.
+// Exit code 0 means the player solved it. An error means the check did not
+// complete and must not count as an attempt.
 func RunChallengeChecker(challenge *database.Challenge, instance *cache.Instance) (cr.ExecResult, error) {
+	return checkInstance(instance.InstanceID, func() (cr.ExecResult, error) {
+		return runChallengeChecker(challenge, instance)
+	})
+}
+
+func runChallengeChecker(challenge *database.Challenge, instance *cache.Instance) (cr.ExecResult, error) {
 	failed := cr.ExecResult{ExitCode: 1}
 
 	// A redeploy or purge must not replace the image while a check is using it.

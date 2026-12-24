@@ -435,11 +435,17 @@ func CleanupOrphanedInstanceContainers() {
 
 	cr.CleanupOrphans()
 	cr.CleanupOrphanedComposeInstances()
+	if err := cr.RemoveOverdueCheckers(); err != nil {
+		log.Warnf("Failed to remove overdue checkers on %s, retrying on next cleanup: %v", core.LOCALHOST, err)
+	}
 
 	for serverDeployed, server := range config.Cfg.AvailableServers {
 		if server.Active && !config.Cfg.UseLocalDockerDaemon(serverDeployed) {
 			remoteManager.CleanupOrphanedOnServer(serverDeployed)
 			remoteManager.CleanupOrphanedComposeInstancesOnServer(serverDeployed)
+			if err := remoteManager.RemoveOverdueCheckersRemote(server); err != nil {
+				log.Warnf("Failed to remove overdue checkers on %s, retrying on next cleanup: %v", serverDeployed, err)
+			}
 		}
 	}
 }

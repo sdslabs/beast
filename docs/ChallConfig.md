@@ -123,6 +123,7 @@ Adding `[challenge.checker]`, even empty, turns the challenge into a checker cha
 - `instanced = true` is required, and the challenge can't be named `checker`.
 - Dockerfile challenges must expose port 22 over TCP. `default_port` is the SSH port, so it must be 22; that is also its default here.
 - The image must provide `sshd` and a user named `beast` in the group `beast-grp`. Beast adds the player's public key to that user.
+- Players can't submit a flag. Only a passing check solves the challenge, even if `flag` is set.
 - Players give their public key in the optional `ssh-key` field at registration. A checker challenge can't be spawned without one.
 - `checker/` is kept out of the player's image, and its files can't be listed in `assets`.
 - The Docker host needs the [Hydra network](Setup.md#hydra-network).
@@ -155,6 +156,8 @@ What the checker can reach:
 | Compose | Every service on the internal network, by service name (the player's box is `ssh`) |
 | Either, with `share_pid = true` | The player's processes and files under `/proc/1/root/` |
 
+With `share_pid = true`, the checker always runs as root, even if its image sets another `USER`. That lets it read the player's files and keeps the player out of its own, so don't switch to another user in `check.sh`.
+
 Rules for `check.sh`. The player is root, so assume they can fake anything on their machine:
 
 - Check the state the fix changes, not only the symptom. For example: the folder's owner, not just a fresh file.
@@ -165,7 +168,7 @@ Rules for `check.sh`. The player is root, so assume they can fake anything on th
 - Don't put the expected answer in arguments or output.
 - For process checks with `share_pid`, use bash builtins over `/proc/*/cmdline`. The player can rename processes, so check what the process does as well.
 
-Players only see that their instance doesn't solve the challenge yet. The exit code and output go to Beast's log, so use different exit codes for different steps to help organizers debug. Exit code 124 means the check timed out.
+Players only see that their instance doesn't solve the challenge yet. The exit code and output go to Beast's log, so use different exit codes for different steps to help organizers debug. Exit code 124 means the check timed out. A check that fails because the instance expired or was deleted meanwhile doesn't count as an attempt.
 
 ## Resources
 
