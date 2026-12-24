@@ -69,6 +69,33 @@ func TestRemoveCheckerIgnoresMissingContainer(t *testing.T) {
 	}
 }
 
+func TestRemoveOverdueCheckers(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var removed []string
+	docker := func(arguments ...string) (string, error) {
+		if arguments[0] == "ps" {
+			return "running 1000\noverdue 999\nstuck 1\nunlabelled \n", nil
+		}
+		id := arguments[len(arguments)-1]
+		removed = append(removed, id)
+		if id == "stuck" {
+			return "daemon busy", errors.New("exit 1")
+		}
+		return "", nil
+	}
+	err := RemoveOverdueCheckersWith(docker, now)
+	if err == nil || !strings.Contains(err.Error(), "stuck") {
+		t.Errorf("removal failure was hidden: %v", err)
+	}
+	if want := []string{"overdue", "stuck", "unlabelled"}; !slices.Equal(removed, want) {
+		t.Errorf("removed %v, want %v", removed, want)
+	}
+	down := func(...string) (string, error) { return "", errors.New("no route") }
+	if RemoveOverdueCheckersWith(down, now) == nil {
+		t.Error("an unreachable worker was reported as clean")
+	}
+}
+
 func buildTestChecker(t *testing.T, script string) string {
 	t.Helper()
 	dir := t.TempDir()

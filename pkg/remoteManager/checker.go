@@ -21,6 +21,11 @@ const (
 	checkerCleanupTimeout  = 30 * time.Second
 )
 
+// RemoveOverdueCheckersRemote is cr.RemoveOverdueCheckers on a worker.
+func RemoveOverdueCheckersRemote(server config.AvailableServer) error {
+	return cr.RemoveOverdueCheckersWith(dockerOnServer(server), time.Now())
+}
+
 type sshConnector func(ctx context.Context) (*ssh.Client, error)
 
 func checkerCommand(name string, checker cr.CheckerConfig) []string {

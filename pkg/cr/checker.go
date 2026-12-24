@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,10 @@ const (
 	checkerMemory     = "256m"
 	checkerCPUs       = "0.5"
 	checkerPidsLimit  = "128"
+
+	checkerDeadlineLabel = "beast.checker.deadline"
+	// Time past a checker's timeout for its runner to stop and remove it.
+	checkerRemovalGrace = 2 * time.Minute
 )
 
 type CheckerConfig struct {
@@ -64,6 +69,7 @@ func CheckerRunArgs(name string, config CheckerConfig) []string {
 		"--label", "beast.instance=true",
 		"--label", "beast.instance.id=" + config.InstanceID,
 		"--label", "beast.checker=true",
+		"--label", fmt.Sprintf("%s=%d", checkerDeadlineLabel, time.Now().Add(config.Timeout+checkerRemovalGrace).Unix()),
 	}
 	if config.PIDContainer != "" {
 		// Reading other users' /proc entries needs these two capabilities.
@@ -93,6 +99,36 @@ func RemoveCheckerWith(docker DockerRunner, name string) error {
 		return fmt.Errorf("remove checker %s: %w: %s", name, err, strings.TrimSpace(output))
 	}
 	return nil
+}
+
+// RemoveOverdueCheckers removes local checkers that outlived their deadline.
+func RemoveOverdueCheckers() error {
+	return RemoveOverdueCheckersWith(runLocalDocker, time.Now())
+}
+
+// RemoveOverdueCheckersWith removes checkers that their runner failed to remove,
+// even while the player's instance is still active. The deadline is a label on
+// the container, so this also covers a restarted Beast and a container that
+// Docker created only after its removal was attempted.
+func RemoveOverdueCheckersWith(docker DockerRunner, now time.Time) error {
+	output, err := docker("ps", "--all", "--no-trunc", "--filter", "label=beast.checker=true",
+		"--format", `{{.ID}} {{.Label "`+checkerDeadlineLabel+`"}}`)
+	if err != nil {
+		return fmt.Errorf("list checkers: %w: %s", err, strings.TrimSpace(output))
+	}
+	var failures []error
+	for _, line := range strings.Split(output, "\n") {
+		id, label, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if id == "" {
+			continue
+		}
+		// Checkers without a valid deadline predate this label.
+		if deadline, err := strconv.ParseInt(label, 10, 64); err == nil && now.Unix() <= deadline {
+			continue
+		}
+		failures = append(failures, RemoveCheckerWith(docker, id))
+	}
+	return errors.Join(failures...)
 }
 
 // RunChecker runs a checker image to completion. An error means that the check
