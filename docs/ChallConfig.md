@@ -166,7 +166,7 @@ Rules for `check.sh`. The player is root, so assume they can fake anything on th
 - Don't put the expected answer in arguments or output.
 - For process checks with `share_pid`, use bash builtins over `/proc/*/cmdline`. The player can rename processes, so check what the process does as well.
 
-Players only see that their instance doesn't solve the challenge yet. The exit code and output go to Beast's log, so use different exit codes for different steps to help organizers debug. Exit code 124 means the check timed out.
+Players only see that their instance doesn't solve the challenge yet. The exit code and output go to Beast's log, so use different exit codes for different steps to help organizers debug. Exit code 124 means the check timed out. A check that fails because the instance expired or was deleted meanwhile doesn't count as an attempt.
 
 ## Resources
 

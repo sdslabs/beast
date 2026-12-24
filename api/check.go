@@ -163,9 +163,13 @@ func checkChallengeHandler(c *gin.Context) {
 
 	result, err := runChallengeChecker(&challenge, instance)
 	if err != nil {
-		log.Errorf("checker for challenge %s could not run on instance %s: %v", challenge.Name, instance.InstanceID, err)
+		log.Errorf("checker for challenge %s did not complete on instance %s: %v", challenge.Name, instance.InstanceID, err)
 		if err := refundCheckAttempt(user.ID, challenge.ID); err != nil {
 			log.Errorf("refund check attempt of user %d on challenge %s: %v", user.ID, challenge.Name, err)
+		}
+		if errors.Is(err, manager.ErrCheckInterrupted) {
+			c.JSON(http.StatusConflict, HTTPErrorResp{Error: "Your instance was stopped during the check, so the check does not count as an attempt."})
+			return
 		}
 		c.JSON(http.StatusInternalServerError, HTTPErrorResp{Error: "The check could not be run, please contact the organizers."})
 		return

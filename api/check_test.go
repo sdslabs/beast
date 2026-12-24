@@ -20,6 +20,7 @@ import (
 	"github.com/sdslabs/beastv4/core/cache"
 	"github.com/sdslabs/beastv4/core/config"
 	"github.com/sdslabs/beastv4/core/database"
+	"github.com/sdslabs/beastv4/core/manager"
 	"github.com/sdslabs/beastv4/pkg/auth"
 	"github.com/sdslabs/beastv4/pkg/cr"
 	"github.com/sdslabs/beastv4/utils"
@@ -227,6 +228,9 @@ func TestCheckChallengeAndSSHKey(t *testing.T) {
 
 	checkerErr = errors.New("secret docker error")
 	expect("broken checker", aliceToken, sad.ID, mine, 500, false, 1)
+	tries(0)
+	checkerErr = errors.Join(manager.ErrCheckInterrupted, errors.New("secret docker error"))
+	expect("instance torn down", aliceToken, sad.ID, mine, 409, false, 1)
 	tries(0)
 	checkerErr, result = nil, cr.ExecResult{ExitCode: 1, Stdout: "secret hint"}
 	expect("unsolved", aliceToken, sad.ID, mine, 200, false, 1)
