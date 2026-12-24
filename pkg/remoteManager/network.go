@@ -14,7 +14,9 @@ func dockerOnServer(server config.AvailableServer) cr.DockerRunner {
 }
 
 func VerifyHydraNetworkRemote(server config.AvailableServer, networkName, bridgeName string) error {
-	if err := cr.VerifyHydraNetworkWith(dockerOnServer(server), networkName, bridgeName); err != nil {
+	if err := cr.VerifyHydraNetworkWith(dockerOnServer(server), func() (string, error) {
+		return RunArgsOnServer(server, cr.HydraFirewallCommand...)
+	}, networkName, bridgeName); err != nil {
 		return fmt.Errorf("worker %s: %w", server.Host, err)
 	}
 	return nil
