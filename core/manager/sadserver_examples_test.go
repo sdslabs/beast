@@ -189,16 +189,24 @@ func TestSadserverExamplesIntegration(t *testing.T) {
 			}
 
 			check(false, "fresh instance")
-			if attack, err := os.ReadFile(filepath.Join(dir, core.HIDDEN, "attack.sh")); err == nil {
+			ssh(tamper)
+			check(false, "after root replaced tools and check scripts")
+			attacks, err := filepath.Glob(filepath.Join(dir, core.HIDDEN, "attack*.sh"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range attacks {
+				attack, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read attack: %v", err)
+				}
 				ssh(string(attack))
-				check(false, "after the cheating attempt")
+				check(false, "after "+filepath.Base(path))
 			}
 			solution, err := os.ReadFile(filepath.Join(dir, core.HIDDEN, "solution.sh"))
 			if err != nil {
 				t.Fatalf("read solution: %v", err)
 			}
-			ssh(tamper)
-			check(false, "after root replaced tools and check scripts")
 			ssh(string(solution))
 			check(true, "after the solution")
 		})
